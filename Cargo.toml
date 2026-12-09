@@ -1,0 +1,12 @@
+[package]
+name = "steamframe-twitchchat"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+font8x8 = "0.3.1"
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
+webpki-roots = "1"
+
+[build-dependencies]
+cc = "1"

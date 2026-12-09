@@ -1,0 +1,8 @@
+# Debian 11 target libc, matching the Steam Linux Runtime 3.0 baseline.
+FROM docker.io/library/debian@sha256:70509c95d1857a3704c0a5d92ee2e0adac95f612a9386889d70760bfd7c1ebba
+RUN --mount=type=secret,id=ca \
+    sed -i '/^deb /d; s|^# deb http:|deb https:|' /etc/apt/sources.list \
+    && apt-get -o Acquire::https::CaInfo=/run/secrets/ca -o Acquire::Check-Valid-Until=false update \
+    && apt-get -o Acquire::https::CaInfo=/run/secrets/ca -o Acquire::Check-Valid-Until=false install -y --no-install-recommends \
+       gcc libc6-dev gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
+    && rm -rf /var/lib/apt/lists/*

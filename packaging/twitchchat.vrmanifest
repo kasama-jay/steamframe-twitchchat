@@ -1,0 +1,18 @@
+{
+  "source": "builtin",
+  "applications": [
+    {
+      "app_key": "dev.kasama.steamframe-twitchchat",
+      "launch_type": "binary",
+      "binary_path": "steamframe-twitchchat",
+      "binary_path_linux_arm": "steamframe-twitchchat",
+      "is_dashboard_overlay": true,
+      "strings": {
+        "en_us": {
+          "name": "Twitch Chat",
+          "description": "Read Twitch chat on your Steam Frame controller"
+        }
+      }
+    }
+  ]
+}
