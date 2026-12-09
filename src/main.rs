@@ -108,14 +108,12 @@ fn channel_or_error(value: &str) -> io::Result<String> {
     })
 }
 
-fn config_dir() -> io::Result<PathBuf> {
-    let home = env::var_os("XDG_CONFIG_HOME")
+fn config_home() -> io::Result<PathBuf> {
+    env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
-        .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".config")));
-    Ok(home
-        .ok_or_else(|| io::Error::other("no home directory"))?
-        .join("steamframe-twitchchat"))
+        .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".config")))
+        .ok_or_else(|| io::Error::other("no home directory"))
 }
 
 const HELP: &str = "Usage: steamframe-twitchchat [--channel LOGIN] [--hand left|right] [--opacity 0..100] [--demo]\n       steamframe-twitchchat --probe LOGIN\n\nSet a channel, left/right hand, or background opacity (saved on launch).\n--demo uses sample text without contacting Twitch. --probe tests anonymous TLS IRC without SteamVR.";
@@ -174,7 +172,7 @@ fn run() -> io::Result<()> {
             _ => return Err(io::Error::other(format!("unknown argument {arg}\n{HELP}"))),
         }
     }
-    let dir = config_dir()?;
+    let dir = config_home()?.join("steamframe-twitchchat");
     fs::create_dir_all(&dir)?;
     let lock = OpenOptions::new()
         .create(true)
@@ -229,7 +227,7 @@ fn overlay(bundle: &Path, config: &Path, mut settings: Settings, demo: bool) -> 
     let mut wrist_dirty = true;
     let mut dash_dirty = true;
     let mut wrist_ready = false;
-    let mut keyboard = false;
+    let mut editor: Option<ui::ChannelEditor> = None;
     let mut last_upload = None;
     let mut last_pin = None;
     let mut upload_errors = 0;
@@ -252,16 +250,33 @@ fn overlay(bundle: &Path, config: &Path, mut settings: Settings, demo: bool) -> 
             match event {
                 vr::Event::Quit => break 'app,
                 vr::Event::Click(x, y) => {
-                    if let Some(action) = ui::hit(x, y) {
+                    if let Some(channel_editor) = &mut editor {
+                        if let Some(key) = ui::editor_hit(x, y) {
+                            dash_dirty = true;
+                            match channel_editor.press(key) {
+                                ui::EditResult::Continue => {}
+                                ui::EditResult::Cancel => editor = None,
+                                ui::EditResult::Save(name) => {
+                                    editor = None;
+                                    if name != settings.channel {
+                                        settings.channel = name;
+                                        if !demo {
+                                            messages.clear();
+                                        }
+                                        client = start_chat(&settings, demo);
+                                        status = startup_status(&settings, demo);
+                                        wrist_dirty = true;
+                                        change = true;
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Some(action) = ui::hit(x, y) {
                         notice = None;
                         dash_dirty = true;
                         match action {
                             Action::Channel => {
-                                keyboard = vr.keyboard(&settings.channel).is_ok();
-                                if !keyboard {
-                                    notice =
-                                        Some("Keyboard unavailable: set channel in settings.conf");
-                                }
+                                editor = Some(ui::ChannelEditor::new(&settings.channel));
                             }
                             Action::Left => {
                                 settings.right = false;
@@ -289,25 +304,6 @@ fn overlay(bundle: &Path, config: &Path, mut settings: Settings, demo: bool) -> 
                         }
                     }
                 }
-                vr::Event::KeyboardDone if keyboard => {
-                    keyboard = false;
-                    dash_dirty = true;
-                    match chat::channel(&vr.read_keyboard()) {
-                        Some(name) if name != settings.channel => {
-                            settings.channel = name;
-                            if !demo {
-                                messages.clear();
-                            }
-                            client = start_chat(&settings, demo);
-                            status = startup_status(&settings, demo);
-                            wrist_dirty = true;
-                            change = true;
-                        }
-                        Some(_) => {}
-                        None => notice = Some("Use a Twitch login: letters, digits or underscore"),
-                    }
-                }
-                vr::Event::KeyboardDone | vr::Event::KeyboardClosed => {}
             }
             if change {
                 last_pin = None;
@@ -337,10 +333,11 @@ fn overlay(bundle: &Path, config: &Path, mut settings: Settings, demo: bool) -> 
             }
         }
         if dash_dirty {
-            vr.draw(
-                Target::Dashboard,
-                &mut ui::dashboard(&settings, notice.unwrap_or(status)),
-            )?;
+            let mut canvas = match &editor {
+                Some(editor) => ui::editor(editor),
+                None => ui::dashboard(&settings, notice.unwrap_or(status)),
+            };
+            vr.draw(Target::Dashboard, &mut canvas)?;
             dash_dirty = false;
         }
         if settings.visible

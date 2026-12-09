@@ -11,6 +11,7 @@ unsafe extern "C" {
     fn framevr_open(
         library: *const c_char,
         manifest: *const c_char,
+        registry: *const c_char,
         w: c_uint,
         h: c_uint,
     ) -> *mut c_void;
@@ -19,15 +20,11 @@ unsafe extern "C" {
     -> c_int;
     fn framevr_pin(vr: *mut c_void, hand: c_int, visible: c_int) -> c_int;
     fn framevr_poll(vr: *mut c_void, x: *mut f32, y: *mut f32) -> c_int;
-    fn framevr_keyboard(vr: *mut c_void, existing: *mut c_char) -> c_int;
-    fn framevr_read_keyboard(vr: *mut c_void, out: *mut c_char, length: c_uint);
 }
 
 pub enum Event {
     Quit,
     Click(f32, f32),
-    KeyboardDone,
-    KeyboardClosed,
 }
 #[derive(Copy, Clone)]
 pub enum Target {
@@ -46,11 +43,15 @@ impl Vr {
                 .as_os_str()
                 .as_bytes(),
         )?;
-        // The bridge only uses these strings during initialization.
+        let registry = crate::config_home()?.join("openvr/openvrpaths.vrpath");
+        let registry = CString::new(registry.as_os_str().as_bytes())?;
+        // Call before starting any worker threads. The bridge may set an OpenVR
+        // environment override and only borrows these strings during startup.
         let ptr = unsafe {
             framevr_open(
                 lib.as_ptr(),
                 manifest.as_ptr(),
+                registry.as_ptr(),
                 crate::ui::DASH_W as u32,
                 crate::ui::DASH_H as u32,
             )
@@ -82,28 +83,8 @@ impl Vr {
         match unsafe { framevr_poll(self.0.as_ptr(), &mut x, &mut y) } {
             1 => Some(Event::Quit),
             2 => Some(Event::Click(x, y)),
-            3 => Some(Event::KeyboardDone),
-            4 => Some(Event::KeyboardClosed),
             _ => None,
         }
-    }
-
-    pub fn keyboard(&mut self, existing: &str) -> io::Result<()> {
-        let mut bytes = CString::new(existing)?.into_bytes_with_nul();
-        result(unsafe { framevr_keyboard(self.0.as_ptr(), bytes.as_mut_ptr().cast()) })
-    }
-
-    pub fn read_keyboard(&mut self) -> String {
-        let mut bytes = [0; 128];
-        unsafe {
-            framevr_read_keyboard(
-                self.0.as_ptr(),
-                bytes.as_mut_ptr().cast(),
-                bytes.len() as u32,
-            )
-        };
-        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-        String::from_utf8_lossy(&bytes[..end]).into_owned()
     }
 }
 

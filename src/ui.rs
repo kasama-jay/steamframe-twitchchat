@@ -1,4 +1,4 @@
-use crate::Settings;
+use crate::{Settings, chat::MAX_CHANNEL_LEN};
 use font8x8::{BASIC_FONTS, GREEK_FONTS, LATIN_FONTS, UnicodeFonts};
 use std::collections::VecDeque;
 
@@ -112,12 +112,20 @@ const CONTROLS: [(Action, Rect); 7] = [
     (Action::Quit, r(330, 280, 286, 40)),
 ];
 
+impl Rect {
+    fn contains(self, x: f32, vr_y: f32) -> bool {
+        let y = DASH_H as f32 - vr_y;
+        x >= self.x as f32
+            && x < (self.x + self.w) as f32
+            && y >= self.y as f32
+            && y < (self.y + self.h) as f32
+    }
+}
+
 pub fn hit(x: f32, vr_y: f32) -> Option<Action> {
-    let y = DASH_H as f32 - vr_y;
-    CONTROLS.iter().find_map(|(action, r)| {
-        (x >= r.x as f32 && x < (r.x + r.w) as f32 && y >= r.y as f32 && y < (r.y + r.h) as f32)
-            .then_some(*action)
-    })
+    CONTROLS
+        .iter()
+        .find_map(|(action, r)| r.contains(x, vr_y).then_some(*action))
 }
 
 pub fn dashboard(settings: &Settings, status: &str) -> Canvas {
@@ -146,6 +154,103 @@ pub fn dashboard(settings: &Settings, status: &str) -> Canvas {
             Action::Quit => ("Quit app", false),
         };
         c.button(rect, label, active);
+    }
+    c
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum EditKey {
+    Character(u8),
+    Clear,
+    Backspace,
+    Cancel,
+    Save,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum EditResult {
+    Continue,
+    Cancel,
+    Save(String),
+}
+
+pub struct ChannelEditor(String);
+
+impl ChannelEditor {
+    pub fn new(channel: &str) -> Self {
+        Self(channel.to_owned())
+    }
+
+    pub fn press(&mut self, key: EditKey) -> EditResult {
+        match key {
+            EditKey::Character(c)
+                if self.0.len() < MAX_CHANNEL_LEN
+                    && (c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_') =>
+            {
+                self.0.push(char::from(c))
+            }
+            EditKey::Character(_) => {}
+            EditKey::Clear => self.0.clear(),
+            EditKey::Backspace => {
+                self.0.pop();
+            }
+            EditKey::Cancel => return EditResult::Cancel,
+            EditKey::Save => return EditResult::Save(std::mem::take(&mut self.0)),
+        }
+        EditResult::Continue
+    }
+}
+
+const EDIT_ROWS: [&[u8]; 4] = [b"1234567890", b"qwertyuiop", b"asdfghjkl_", b"zxcvbnm"];
+const EDIT_BUTTONS: [(EditKey, Rect, &str); 4] = [
+    (EditKey::Clear, r(24, 284, 104, 36), "Clear"),
+    (EditKey::Backspace, r(138, 284, 152, 36), "Delete"),
+    (EditKey::Cancel, r(306, 284, 144, 36), "Cancel"),
+    (EditKey::Save, r(466, 284, 150, 36), "Save"),
+];
+
+fn editor_chars() -> impl Iterator<Item = (u8, Rect)> {
+    EDIT_ROWS.into_iter().enumerate().flat_map(|(row, chars)| {
+        chars
+            .iter()
+            .copied()
+            .enumerate()
+            .map(move |(col, c)| (c, r(24 + 60 * col, 104 + 42 * row, 52, 36)))
+    })
+}
+
+pub fn editor_hit(x: f32, vr_y: f32) -> Option<EditKey> {
+    editor_chars()
+        .find_map(|(c, r)| r.contains(x, vr_y).then_some(EditKey::Character(c)))
+        .or_else(|| {
+            EDIT_BUTTONS
+                .iter()
+                .find_map(|(key, r, _)| r.contains(x, vr_y).then_some(*key))
+        })
+}
+
+pub fn editor(state: &ChannelEditor) -> Canvas {
+    let mut c = Canvas::new(DASH_W, DASH_H, [24, 19, 35, 255]);
+    c.rect(0, 0, DASH_W, 4, BORDER);
+    c.text(24, 22, 3, "Twitch channel", INK);
+    c.rect(24, 56, 592, 36, BUTTON);
+    c.text(36, 66, 2, &format!("#{}|", state.0), INK);
+    c.text(
+        540,
+        72,
+        1,
+        &format!("{}/{MAX_CHANNEL_LEN}", state.0.len()),
+        MUTED,
+    );
+    for (key, rect) in editor_chars() {
+        c.button(
+            rect,
+            char::from(key.to_ascii_uppercase()).encode_utf8(&mut [0; 4]),
+            false,
+        );
+    }
+    for (key, rect, label) in EDIT_BUTTONS {
+        c.button(rect, label, key == EditKey::Save);
     }
     c
 }
@@ -269,5 +374,36 @@ mod tests {
         assert_eq!(hit(f32::NAN, 0.0), None);
         assert_eq!(wrap("ééééé éé", 4), ["éééé", "é éé"]);
         assert_eq!(wrap("one two three", 7), ["one two", "three"]);
+    }
+
+    #[test]
+    fn controller_keyboard_can_edit_save_or_cancel_a_channel() {
+        let mut editor = ChannelEditor::new("old");
+        let click = |x, y| editor_hit(x, DASH_H as f32 - y).unwrap();
+        assert_eq!(editor.press(click(30.0, 290.0)), EditResult::Continue); // Clear
+        for (x, y) in [(30.0, 112.0), (30.0, 155.0), (568.0, 194.0)] {
+            assert_eq!(editor.press(click(x, y)), EditResult::Continue);
+        }
+        assert_eq!(editor.press(click(146.0, 290.0)), EditResult::Continue); // Delete
+        assert_eq!(
+            editor.press(click(475.0, 290.0)),
+            EditResult::Save("1q".into())
+        );
+        assert_eq!(editor.press(click(315.0, 290.0)), EditResult::Cancel);
+        assert_eq!(editor_hit(79.0, DASH_H as f32 - 112.0), None); // gap
+    }
+
+    #[test]
+    fn channel_keyboard_enforces_irc_length_and_alphabet() {
+        let mut editor = ChannelEditor::new("");
+        for ch in std::iter::repeat_n(b'a', MAX_CHANNEL_LEN + 1).chain(*b"\n!") {
+            editor.press(EditKey::Character(ch));
+        }
+        assert_eq!(
+            editor.press(EditKey::Save),
+            EditResult::Save("a".repeat(MAX_CHANNEL_LEN))
+        );
+        editor.press(EditKey::Character(b'\n'));
+        assert_eq!(editor.press(EditKey::Save), EditResult::Save(String::new()));
     }
 }

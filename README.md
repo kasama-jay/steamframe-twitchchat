@@ -9,14 +9,14 @@ An experimental, native SteamVR overlay. It shows recent Twitch chat next to the
 
    ```sh
    cd ~/Downloads
-   tar -xzf steamframe-twitchchat-v0.1.0-linux-arm64.tar.gz
-   cd steamframe-twitchchat-v0.1.0-linux-arm64
+   tar -xzf steamframe-twitchchat-v0.1.1-linux-arm64.tar.gz
+   cd steamframe-twitchchat-v0.1.1-linux-arm64
    ./install.sh
    ```
 
-   The release includes a `.sha256` file; if you downloaded it too, verify the archive before extraction with `sha256sum -c steamframe-twitchchat-v0.1.0-linux-arm64.tar.gz.sha256`.
+   The release includes a `.sha256` file; if you downloaded it too, verify the archive before extraction with `sha256sum -c steamframe-twitchchat-v0.1.1-linux-arm64.tar.gz.sha256`.
 3. With native SteamVR running, use **SteamVR dashboard → + → Twitch Chat**. If the launch entry doesn't appear, run `~/.local/opt/steamframe-twitchchat/launch.sh` on the headset instead. After launch, open the **Twitch Chat** dashboard tab.
-4. Click the channel field, enter the Twitch login (not the URL), and confirm with the keyboard’s **Done** key. Pick **Left** or **Right** and adjust the **Background** opacity with **− / +**. Close the dashboard to play; the wrist panel itself doesn't capture input.
+4. Click the channel field, use the controller laser to enter the Twitch login (not the URL) on the built-in keyboard, and select **Save**. To disconnect from Twitch, select **Clear**, then **Save**. Pick **Left** or **Right** and adjust the **Background** opacity with **− / +**. Close the dashboard to play; the wrist panel itself doesn't capture input.
 
 ### First hardware check
 
@@ -26,10 +26,11 @@ An experimental, native SteamVR overlay. It shows recent Twitch chat next to the
 
 ### Troubleshooting
 
-- If the SteamVR keyboard doesn't work, quit the overlay, then run `~/.local/opt/steamframe-twitchchat/launch.sh --channel YOUR_CHANNEL --hand left --opacity 72` with SteamVR running. Overrides are saved. You can also edit `${XDG_CONFIG_HOME:-$HOME/.config}/steamframe-twitchchat/settings.conf` while the overlay is closed.
+- To configure chat without the dashboard, quit the overlay, then run `~/.local/opt/steamframe-twitchchat/launch.sh --channel YOUR_CHANNEL --hand left --opacity 72` with SteamVR running. Overrides are saved. You can also create or edit `${XDG_CONFIG_HOME:-$HOME/.config}/steamframe-twitchchat/settings.conf` while the overlay is closed; set `channel=YOUR_CHANNEL` on its own line.
+- The bundled OpenVR SDK defaults to a build-machine registry path. The app now looks for your standard OpenVR registry under `${XDG_CONFIG_HOME:-$HOME/.config}/openvr/openvrpaths.vrpath` first. If you use a nonstandard SteamVR registry, set `VR_PATHREG_OVERRIDE` to its full path when launching.
 - `~/.local/opt/steamframe-twitchchat/launch.sh --probe twitch` checks whether Twitch still accepts an anonymous connection and channel join, without starting VR.
 - Terminal launches print diagnostics to the terminal. Desktop/dashboard launcher output goes to `${XDG_STATE_HOME:-$HOME/.local/state}/steamframe-twitchchat/overlay.log`. Chat messages are not written to disk.
-- This release has not been validated on a headset yet. Native gameplay, launch order, wrist angle, dashboard keyboard, Steam Link, compositor recovery, and long sessions are hardware test items. The first build uses `SetOverlayRaw`; please report flicker or crashes on busy channels. Legacy anonymous Twitch IRC isn't a guaranteed API, and emotes and unsupported scripts aren't rendered as native glyphs in this build.
+- The original demo launched on a Steam Frame with a manual registry override. The built-in keyboard and automatic registry discovery still need a headset retest. Native gameplay, launch order, wrist angle, Steam Link, compositor recovery, and long sessions are also hardware test items. The first build uses `SetOverlayRaw`; please report flicker or crashes on busy channels. Legacy anonymous Twitch IRC isn't a guaranteed API, and emotes and unsupported scripts aren't rendered as native glyphs in this build.
 
 ## Build
 

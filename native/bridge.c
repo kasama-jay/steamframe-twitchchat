@@ -49,7 +49,17 @@ static int check(struct framevr *vr, EVROverlayError error, const char *op) {
     return error;
 }
 
-struct framevr *framevr_open(const char *library, const char *manifest, unsigned w, unsigned h) {
+struct framevr *framevr_open(const char *library, const char *manifest, const char *registry, unsigned w, unsigned h) {
+    // The Valve 64 KiB-aligned ARM64 client defaults to a build machine path.
+    // Use the SteamOS user's real registry if no explicit override was supplied.
+    // Called before the Rust app starts any worker threads or loads OpenVR.
+    const char *override = getenv("VR_PATHREG_OVERRIDE");
+    if ((!override || !*override) && access(registry, R_OK) == 0) {
+        if (setenv("VR_PATHREG_OVERRIDE", registry, 1) != 0) {
+            perror("Set OpenVR path registry");
+            return NULL;
+        }
+    }
     struct framevr *vr = calloc(1, sizeof(*vr));
     if (!vr) return NULL;
     vr->last_hand = -1;
@@ -156,20 +166,8 @@ int framevr_poll(struct framevr *vr, float *x, float *y) {
             *x = event.data.mouse.x;
             *y = event.data.mouse.y;
             return 2;
-        case EVREventType_VREvent_KeyboardDone: return 3;
-        case EVREventType_VREvent_KeyboardClosed: return 4;
+        default: break;
         }
     }
     return 0;
-}
-
-int framevr_keyboard(struct framevr *vr, char *existing) {
-    return check(vr, vr->overlay->ShowKeyboardForOverlay(vr->dashboard,
-        EGamepadTextInputMode_k_EGamepadTextInputModeNormal,
-        EGamepadTextInputLineMode_k_EGamepadTextInputLineModeSingleLine,
-        0, "Twitch channel login", 25, existing, 0), "Open SteamVR keyboard");
-}
-
-void framevr_read_keyboard(struct framevr *vr, char *out, unsigned length) {
-    vr->overlay->GetKeyboardText(out, length);
 }

@@ -15,6 +15,7 @@ use std::{
 const HOST: &str = "irc.chat.twitch.tv";
 const PORT: u16 = 6697;
 const MAX_LINE: usize = 8192;
+pub const MAX_CHANNEL_LEN: usize = 25;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Event {
@@ -35,7 +36,7 @@ impl Drop for Chat {
 
 pub fn channel(input: &str) -> Option<String> {
     let name = input.trim().trim_start_matches('#');
-    (name.len() <= 25 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+    (name.len() <= MAX_CHANNEL_LEN && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
         .then(|| name.to_ascii_lowercase())
 }
 
@@ -172,7 +173,7 @@ fn session(
                         name: name
                             .chars()
                             .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
-                            .take(25)
+                            .take(MAX_CHANNEL_LEN)
                             .collect(),
                         text: text.chars().filter(|c| !c.is_control()).take(500).collect(),
                     });
