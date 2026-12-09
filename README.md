@@ -4,7 +4,7 @@ An experimental, native SteamVR overlay. It shows recent Twitch chat next to the
 
 ## Install the ARM64 test build
 
-1. [Download the Linux ARM64 release archive](https://github.com/kasama-jay/steamframe-twitchchat/releases/latest) and copy it to `Downloads` on your Steam Frame. If updating, quit Twitch Chat from its dashboard tab first.
+1. [Download the Linux ARM64 release archive](https://github.com/kasama-jay/steamframe-twitchchat/releases) and copy it to `Downloads` on your Steam Frame. If updating, quit Twitch Chat from its dashboard tab first.
 2. In Desktop Mode, open a terminal on the headset. Run as your normal user, not with `sudo`:
 
    ```sh
