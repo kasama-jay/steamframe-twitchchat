@@ -12,6 +12,7 @@ struct framevr {
     void (*shutdown)(void);
     struct VR_IVRSystem_FnTable *system;
     struct VR_IVROverlay_FnTable *overlay;
+    struct VR_IVRCompositor_FnTable *compositor;
     VROverlayHandle_t panel, dashboard, icon;
     TrackedDeviceIndex_t last_device;
     int last_anchor, last_x_cm, last_y_cm, showing;
@@ -82,6 +83,7 @@ struct framevr *framevr_open(const char *library, const char *manifest, const ch
     vr->shutdown = shutdown;
     vr->system = (void *)interface(get, IVRSystem_Version);
     vr->overlay = (void *)interface(get, IVROverlay_Version);
+    vr->compositor = (void *)interface(get, IVRCompositor_Version);
     struct VR_IVRApplications_FnTable *apps = (void *)interface(get, IVRApplications_Version);
     if (!vr->system || !vr->overlay || !apps) goto fail;
     EVRApplicationError app_error = apps->AddApplicationManifest((char *)manifest, false);
@@ -187,4 +189,45 @@ int framevr_poll(struct framevr *vr, float *x, float *y) {
         }
     }
     return 0;
+}
+
+// Vulkan is optional. SteamVR reports the extension lists and GPU that a
+// Vulkan overlay must use; the application owns the Vulkan resources.
+unsigned framevr_vk_extensions(struct framevr *vr, uint64_t physical, char *out, unsigned len) {
+    if (!vr->compositor) return 0;
+    return physical ? vr->compositor->GetVulkanDeviceExtensionsRequired((struct VkPhysicalDevice_T *)(uintptr_t)physical, out, len)
+                    : vr->compositor->GetVulkanInstanceExtensionsRequired(out, len);
+}
+
+uint64_t framevr_vk_output(struct framevr *vr, uint64_t instance) {
+    uint64_t device = 0;
+    if (vr->compositor)
+        vr->system->GetOutputDevice(&device, ETextureType_TextureType_Vulkan, (struct VkInstance_T *)(uintptr_t)instance);
+    return device;
+}
+
+struct framevr_texture {
+    uint64_t image, device, physical, instance, queue;
+    uint32_t family, width, height, format;
+};
+
+int framevr_vk_submit(struct framevr *vr, const struct framevr_texture *src) {
+    VRVulkanTextureData_t data = {
+        .m_nImage = src->image,
+        .m_pDevice = (struct VkDevice_T *)(uintptr_t)src->device,
+        .m_pPhysicalDevice = (struct VkPhysicalDevice_T *)(uintptr_t)src->physical,
+        .m_pInstance = (struct VkInstance_T *)(uintptr_t)src->instance,
+        .m_pQueue = (struct VkQueue_T *)(uintptr_t)src->queue,
+        .m_nQueueFamilyIndex = src->family,
+        .m_nWidth = src->width,
+        .m_nHeight = src->height,
+        .m_nFormat = src->format,
+        .m_nSampleCount = 1,
+    };
+    Texture_t texture = { &data, ETextureType_TextureType_Vulkan, EColorSpace_ColorSpace_Gamma };
+    return check(vr, vr->overlay->SetOverlayTexture(vr->panel, &texture), "Submit Vulkan chat texture");
+}
+
+int framevr_clear_chat(struct framevr *vr) {
+    return check(vr, vr->overlay->ClearOverlayTexture(vr->panel), "Clear chat texture");
 }

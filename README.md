@@ -9,12 +9,12 @@ An experimental, native SteamVR overlay. It shows recent Twitch chat attached to
 
    ```sh
    cd ~/Downloads
-   tar -xzf steamframe-twitchchat-v0.2.0-linux-arm64.tar.gz
-   cd steamframe-twitchchat-v0.2.0-linux-arm64
+   tar -xzf steamframe-twitchchat-v0.3.0-linux-arm64.tar.gz
+   cd steamframe-twitchchat-v0.3.0-linux-arm64
    ./install.sh
    ```
 
-   The release includes a `.sha256` file; if you downloaded it too, verify the archive before extraction with `sha256sum -c steamframe-twitchchat-v0.2.0-linux-arm64.tar.gz.sha256`.
+   The release includes a `.sha256` file; if you downloaded it too, verify the archive before extraction with `sha256sum -c steamframe-twitchchat-v0.3.0-linux-arm64.tar.gz.sha256`.
 3. With native SteamVR running, use **SteamVR dashboard → + → Twitch Chat**. If the launch entry doesn't appear, run `~/.local/opt/steamframe-twitchchat/launch.sh` on the headset instead. After launch, open the **Twitch Chat** dashboard tab.
 4. Click the channel field, use the controller laser to enter the Twitch login (not the URL) on the built-in keyboard, and select **Save**. To disconnect from Twitch, select **Clear**, then **Save**. Pick **Left**, **Right**, or **Head**, and adjust the **Background** opacity with **− / +**. Close the dashboard to play; the chat panel itself doesn’t capture input.
 
@@ -24,19 +24,25 @@ Open **Placement** in the Twitch Chat dashboard. The **X / Y** buttons move the 
 
 For manual configuration, the settings file also accepts `anchor=head`, `rows=12`, `head_x_cm=10`, and `head_y_cm=-4` on separate lines. The left and right anchors use `left_x_cm`, `left_y_cm`, `right_x_cm`, and `right_y_cm`. Positive or negative offsets up to 60 cm are supported. The equivalent launch flags for anchor and height are `--anchor head --rows 12`.
 
+### Emotes
+
+Twitch global, subscriber/channel, and other native emotes are rendered from the emote IDs in live Twitch IRC messages. BetterTTV global, channel and shared sets and 7TV global and active channel sets load automatically over HTTPS for the selected channel. Native Twitch tags win on a conflict; for text matches, channel sets win over global sets, and 7TV wins ties. 7TV zero-width emotes stack over the preceding emote. BetterTTV’s special modifier commands (such as `h!`) are displayed as text; they are effects, not normal emote images.
+
+Emotes are fetched on demand. The overlay shows the original text until the image loads, and keeps text visible if the asset is unavailable. Animated GIF, WebP and APNG emotes play on the Vulkan texture path at up to 12 updates/sec. If Vulkan is unavailable, the overlay uses still frames. To force still frames, quit the overlay and launch with `~/.local/opt/steamframe-twitchchat/launch.sh --static-emotes`.
+
 ### First hardware check
 
-- Start with `~/.local/opt/steamframe-twitchchat/launch.sh --demo` to see sample messages without a network connection. Quit it from the dashboard before launching the live app.
+- Start with `~/.local/opt/steamframe-twitchchat/launch.sh --demo` to see sample messages and both static and animated sample emotes without a network connection. Quit it from the dashboard before launching the live app.
 - Check both controllers, the head anchor, and readability, and whether text stays opaque when lowering the background opacity. Then open a standalone VR title, first with the overlay already running and then with the game already running. Try briefly letting the chosen controller lose tracking.
-- Try a busy Twitch channel. Only new messages are shown, not chat history. The display keeps a small rolling buffer and caps chat image updates at about 1.3 Hz.
+- Try a busy Twitch channel. Only new messages are shown, not chat history. The display keeps a small rolling buffer. On the raw texture path, chat updates are capped at about 1.3 Hz.
 
 ### Troubleshooting
 
 - To configure chat without the dashboard, quit the overlay, then run `~/.local/opt/steamframe-twitchchat/launch.sh --channel YOUR_CHANNEL --anchor left --opacity 72` with SteamVR running. Overrides are saved. You can also create or edit `${XDG_CONFIG_HOME:-$HOME/.config}/steamframe-twitchchat/settings.conf` while the overlay is closed; set `channel=YOUR_CHANNEL` on its own line.
 - The bundled OpenVR SDK defaults to a build-machine registry path. The app now looks for your standard OpenVR registry under `${XDG_CONFIG_HOME:-$HOME/.config}/openvr/openvrpaths.vrpath` first. If you use a nonstandard SteamVR registry, set `VR_PATHREG_OVERRIDE` to its full path when launching.
-- `~/.local/opt/steamframe-twitchchat/launch.sh --probe twitch` checks whether Twitch still accepts an anonymous connection and channel join, without starting VR.
+- `~/.local/opt/steamframe-twitchchat/launch.sh --probe twitch` tests the anonymous IRC join. `--probe-emotes ROOM_ID` tests provider lookups and downloads example emotes, without starting VR.
 - Terminal launches print diagnostics to the terminal. Desktop/dashboard launcher output goes to `${XDG_STATE_HOME:-$HOME/.local/state}/steamframe-twitchchat/overlay.log`. Chat messages are not written to disk.
-- The previous release was confirmed working on Steam Frame. The head anchor, offsets, and resized panel are new and still need a headset retest. Native gameplay, launch order, Steam Link, compositor recovery, and long sessions remain hardware test items. The first build uses `SetOverlayRaw`; please report flicker or crashes on busy channels. Legacy anonymous Twitch IRC isn't a guaranteed API, and emotes and unsupported scripts aren't rendered as native glyphs in this build.
+- The previous release was confirmed working on Steam Frame. This release’s animated overlay uploads still need a headset retest. Legacy anonymous Twitch IRC is not a guaranteed API, and unsupported scripts still fall back to a limited font.
 
 ## Build
 

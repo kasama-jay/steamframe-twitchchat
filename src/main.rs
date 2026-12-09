@@ -1,6 +1,8 @@
 mod chat;
+mod emotes;
 mod ui;
 mod vr;
+mod vulkan;
 
 use std::{
     collections::VecDeque,
@@ -210,7 +212,7 @@ fn config_home() -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::other("no home directory"))
 }
 
-const HELP: &str = "Usage: steamframe-twitchchat [--channel LOGIN] [--anchor left|right|head] [--rows 2..18] [--opacity 0..100] [--demo]\n       steamframe-twitchchat --probe LOGIN\n\nSet a channel, attachment, panel height, or opacity (saved on launch).\n--demo uses sample text without contacting Twitch. --probe tests anonymous TLS IRC without SteamVR.";
+const HELP: &str = "Usage: steamframe-twitchchat [--channel LOGIN] [--anchor left|right|head] [--rows 2..18] [--opacity 0..100] [--static-emotes] [--demo]\n       steamframe-twitchchat --probe LOGIN\n\nSet a channel, attachment, panel height, or opacity (saved on launch).\n--demo uses sample text and emotes without contacting Twitch. --static-emotes disables animation.\n--probe tests anonymous TLS IRC. --probe-emotes ROOM_ID tests CDN images and catalogs.";
 
 fn main() -> ExitCode {
     if let Err(error) = run() {
@@ -224,6 +226,7 @@ fn run() -> io::Result<()> {
     let mut args = env::args().skip(1).peekable();
     let mut overrides = Vec::new();
     let mut demo = false;
+    let mut static_emotes = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--help" | "-h" => {
@@ -235,7 +238,9 @@ fn run() -> io::Result<()> {
                 return Ok(());
             }
             "--demo" => demo = true,
-            "--channel" | "--anchor" | "--hand" | "--rows" | "--opacity" | "--probe" => {
+            "--static-emotes" => static_emotes = true,
+            "--channel" | "--anchor" | "--hand" | "--rows" | "--opacity" | "--probe"
+            | "--probe-emotes" => {
                 let value = args
                     .next()
                     .filter(|v| !v.starts_with("--"))
@@ -250,11 +255,18 @@ fn run() -> io::Result<()> {
                     }
                     "--rows" => overrides.push(("rows", rows(&value)?.to_string())),
                     "--opacity" => overrides.push(("opacity", opacity(&value)?.to_string())),
+                    "--probe-emotes" => {
+                        if args.peek().is_some() || demo || static_emotes || !overrides.is_empty() {
+                            return Err(io::Error::other("usage: --probe-emotes ROOM_ID"));
+                        }
+                        return emotes::probe(&value);
+                    }
                     "--probe" => {
                         let channel = channel_or_error(&value)?;
                         if channel.is_empty()
                             || args.peek().is_some()
                             || demo
+                            || static_emotes
                             || !overrides.is_empty()
                         {
                             return Err(io::Error::other("usage: --probe LOGIN"));
@@ -290,7 +302,7 @@ fn run() -> io::Result<()> {
     let bundle = exe
         .parent()
         .ok_or_else(|| io::Error::other("executable has no parent directory"))?;
-    overlay(bundle, &config, settings, demo)
+    overlay(bundle, &config, settings, demo, static_emotes)
 }
 
 fn probe(channel: String) -> io::Result<()> {
@@ -311,11 +323,22 @@ fn probe(channel: String) -> io::Result<()> {
     Err(io::Error::other("timed out waiting for a Twitch IRC join"))
 }
 
-fn overlay(bundle: &Path, config: &Path, mut settings: Settings, demo: bool) -> io::Result<()> {
+fn overlay(
+    bundle: &Path,
+    config: &Path,
+    mut settings: Settings,
+    demo: bool,
+    static_emotes: bool,
+) -> io::Result<()> {
     use ui::Action;
     let mut vr = vr::Vr::open(bundle)?;
     vr.draw(Target::Icon, &mut ui::icon())?;
     let mut messages = VecDeque::with_capacity(24);
+    let mut catalog = emotes::Catalog::default();
+    let mut assets = emotes::Assets::new();
+    let started = Instant::now();
+    let mut animated_on_screen = false;
+    let mut last_pixels = None;
     let mut client = start_chat(&settings, demo);
     let mut status = startup_status(&settings, demo);
     let mut notice = None;
@@ -328,17 +351,18 @@ fn overlay(bundle: &Path, config: &Path, mut settings: Settings, demo: bool) -> 
     let mut last_pin = None;
     let mut upload_errors = 0;
     if demo {
+        assets.demo(&mut catalog);
         for (name, text) in [
             ("hello_frame", "Hey chat!"),
-            ("moonbase", "Hello from the Moon."),
+            ("moonbase", "Hello from the Moon. DemoStatic"),
             ("wrist_test", "Try the Placement menu."),
             ("pixelpilot", "Switch hands or try Head."),
             ("moonbase", "I like it a little lower."),
             ("hello_frame", "Make the panel taller to fit more chat."),
             ("jadefox", "Same username, same color!"),
-            ("wrist_test", "Demo mode - no network."),
+            ("wrist_test", "DemoAnimated DemoStatic DemoAnimated"),
         ] {
-            messages.push_back((name.into(), text.into()));
+            messages.push_back(chat::Message::new(name, text, ""));
         }
     }
     'app: loop {
@@ -362,6 +386,7 @@ fn overlay(bundle: &Path, config: &Path, mut settings: Settings, demo: bool) -> 
                                         settings.channel = name;
                                         if !demo {
                                             messages.clear();
+                                            catalog = emotes::Catalog::default();
                                         }
                                         client = start_chat(&settings, demo);
                                         status = startup_status(&settings, demo);
@@ -446,11 +471,12 @@ fn overlay(bundle: &Path, config: &Path, mut settings: Settings, demo: bool) -> 
                         chat_dirty = true;
                     }
                     chat::Event::Status(_) => {}
-                    chat::Event::Message { name, text } => {
+                    chat::Event::RoomId(id) => catalog.room(id),
+                    chat::Event::Message(message) => {
                         if messages.len() == 24 {
                             messages.pop_front();
                         }
-                        messages.push_back((name, text));
+                        messages.push_back(message);
                         chat_dirty = true;
                     }
                 }
@@ -465,24 +491,55 @@ fn overlay(bundle: &Path, config: &Path, mut settings: Settings, demo: bool) -> 
             vr.draw(Target::Dashboard, &mut canvas)?;
             dash_dirty = false;
         }
+        let catalog_changed = catalog.poll();
+        let assets_changed = assets.poll();
+        chat_dirty |= catalog_changed || assets_changed;
+        let animate = animated_on_screen && vr.animation_active();
+        let update_every = if vr.animation_active() {
+            Duration::from_millis(83)
+        } else {
+            Duration::from_millis(750)
+        };
         if settings.visible
-            && chat_dirty
-            && last_upload.is_none_or(|t: Instant| t.elapsed() >= Duration::from_millis(750))
+            && (chat_dirty || animate)
+            && last_upload.is_none_or(|t: Instant| t.elapsed() >= update_every)
         {
             last_upload = Some(Instant::now());
-            match vr.draw(
-                Target::Chat,
-                &mut ui::chat_panel(&settings, status, &messages),
-            ) {
-                Ok(()) => {
-                    upload_errors = 0;
-                    chat_ready = true;
-                    chat_dirty = false;
-                }
-                Err(error) => {
-                    upload_errors += 1;
-                    if upload_errors == 3 {
-                        return Err(error);
+            let was_vulkan = vr.animation_active();
+            let mut frame = ui::chat_panel(
+                &settings,
+                status,
+                &messages,
+                &catalog,
+                &assets,
+                was_vulkan.then(|| started.elapsed().as_millis() as u64),
+            );
+            for key in &frame.visible_assets {
+                assets.touch(key);
+            }
+            animated_on_screen = frame.animated;
+            if frame.animated && !static_emotes && !was_vulkan {
+                vr.prepare_animation();
+            }
+            if last_pixels.as_ref() == Some(&frame.canvas.pixels)
+                && was_vulkan == vr.animation_active()
+            {
+                chat_dirty = false;
+            } else {
+                match vr.draw_chat(&mut frame.canvas) {
+                    Ok(()) => {
+                        last_pixels = Some(frame.canvas.pixels);
+                        upload_errors = 0;
+                        chat_ready = true;
+                        chat_dirty = false;
+                    }
+                    Err(error) => {
+                        last_pixels = None;
+                        chat_dirty = true;
+                        upload_errors += 1;
+                        if upload_errors == 3 {
+                            return Err(error);
+                        }
                     }
                 }
             }

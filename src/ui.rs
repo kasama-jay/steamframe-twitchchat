@@ -1,4 +1,8 @@
-use crate::{Anchor, Settings, chat::MAX_CHANNEL_LEN};
+use crate::{
+    Anchor, Settings,
+    chat::{MAX_CHANNEL_LEN, Message},
+    emotes::{Assets, Catalog, Key, Provider},
+};
 use font8x8::{BASIC_FONTS, GREEK_FONTS, LATIN_FONTS, UnicodeFonts};
 use std::collections::VecDeque;
 
@@ -68,6 +72,16 @@ impl Canvas {
         }
     }
 
+    fn sprite(&mut self, x: usize, y: usize, sprite: &image::RgbaImage) {
+        for (sx, sy, pixel) in sprite.enumerate_pixels() {
+            let (x, y) = (x + sx as usize, y + sy as usize);
+            if x < self.width && y < self.height {
+                let i = (y * self.width + x) * 4;
+                over(&mut self.pixels[i..i + 4], pixel.0);
+            }
+        }
+    }
+
     fn button(&mut self, r: Rect, label: &str, active: bool) {
         self.rect(r.x, r.y, r.w, r.h, if active { ACTIVE } else { BUTTON });
         let text_w = label.chars().count() * 16;
@@ -79,6 +93,26 @@ impl Canvas {
             INK,
         );
     }
+}
+
+// Source-over compositing for straight-alpha overlays (text and emote edges
+// must stay opaque even if the user chooses a transparent background).
+fn over(dst: &mut [u8], src: Color) {
+    let a = u32::from(src[3]);
+    if a == 0 {
+        return;
+    }
+    if a == 255 {
+        dst.copy_from_slice(&src);
+        return;
+    }
+    let bg = u32::from(dst[3]) * (255 - a);
+    let fg = a * 255;
+    let total = fg + bg;
+    for i in 0..3 {
+        dst[i] = ((u32::from(src[i]) * fg + u32::from(dst[i]) * bg + total / 2) / total) as u8;
+    }
+    dst[3] = ((total + 127) / 255) as u8;
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -323,14 +357,26 @@ pub fn icon() -> Canvas {
     c
 }
 
+const TEXT_WIDTH: usize = 16;
+const LINE_HEIGHT: usize = 21;
+const CHAT_WIDTH: usize = 480;
+
+pub struct ChatImage {
+    pub canvas: Canvas,
+    pub visible_assets: Vec<Key>,
+    pub animated: bool,
+}
+
 pub fn chat_panel(
     settings: &Settings,
     status: &str,
-    messages: &VecDeque<(String, String)>,
-) -> Canvas {
-    const LINE_HEIGHT: usize = 21;
-    let row_count = usize::from(settings.rows);
-    let height = 84 + row_count * LINE_HEIGHT;
+    messages: &VecDeque<Message>,
+    catalog: &Catalog,
+    cache: &Assets,
+    clock: Option<u64>,
+) -> ChatImage {
+    let rows = usize::from(settings.rows);
+    let height = 84 + rows * LINE_HEIGHT;
     let mut c = Canvas::new(
         512,
         height,
@@ -353,15 +399,32 @@ pub fn chat_panel(
     }
     c.text(16, height - 22, 1, status, INK);
     let mut lines = VecDeque::new();
-    for (name, text) in messages {
-        let prefix = format!("{name}: ");
-        let prefix_length = prefix.chars().count();
-        let color = name_color(name);
-        for (i, line) in wrap(&format!("{prefix}{text}"), 30).into_iter().enumerate() {
-            if lines.len() == row_count {
+    for msg in messages {
+        let mut line = Layout::default();
+        line.text(&format!("{}:", msg.name), name_color(&msg.name));
+        line.space();
+        let mut start = 0;
+        for native in &msg.emotes {
+            line.plain(&msg.text[start..native.start], catalog, cache);
+            line.emote(
+                Key {
+                    provider: Provider::Twitch,
+                    id: native.id.clone(),
+                },
+                &msg.text[native.start..native.end],
+                false,
+                cache,
+            );
+            start = native.end;
+        }
+        line.plain(&msg.text[start..], catalog, cache);
+        line.finish();
+        // Retain only the latest wrapped rows across messages.
+        for row in line.lines {
+            if lines.len() == rows {
                 lines.pop_front();
             }
-            lines.push_back((line, if i == 0 { prefix_length } else { 0 }, color));
+            lines.push_back(row);
         }
     }
     if lines.is_empty() {
@@ -377,18 +440,145 @@ pub fn chat_panel(
             INK,
         );
     }
-    for (row, (line, prefix, color)) in lines.into_iter().enumerate() {
-        let (first, rest): (String, String) = split_chars(&line, prefix);
-        c.text(16, 56 + row * LINE_HEIGHT, 2, &first, color);
-        c.text(
-            16 + first.chars().count() * 16,
-            56 + row * LINE_HEIGHT,
-            2,
-            &rest,
-            INK,
-        );
+    let mut visible_assets = Vec::new();
+    let mut animated = false;
+    for (row, draws) in lines.into_iter().enumerate() {
+        let y = 55 + row * LINE_HEIGHT;
+        for (x, run) in draws {
+            match run {
+                Draw::Text(text, color) => c.text(16 + x, y + 2, 2, &text, color),
+                Draw::Emote {
+                    key,
+                    fallback,
+                    stacked,
+                } => {
+                    if let Some(sprite) = cache.peek(&key) {
+                        let frame = sprite.at(clock);
+                        animated |= sprite.animated();
+                        c.sprite(
+                            16 + x,
+                            y + (LINE_HEIGHT - frame.height() as usize) / 2,
+                            frame,
+                        );
+                    } else if !stacked {
+                        c.text(16 + x, y + 2, 2, &fallback, INK);
+                    }
+                    visible_assets.push(key);
+                }
+            }
+        }
     }
-    c
+    ChatImage {
+        canvas: c,
+        visible_assets,
+        animated,
+    }
+}
+
+#[derive(Debug)]
+enum Draw {
+    Text(String, Color),
+    Emote {
+        key: Key,
+        fallback: String,
+        stacked: bool,
+    },
+}
+
+#[derive(Default)]
+struct Layout {
+    lines: Vec<Vec<(usize, Draw)>>,
+    draws: Vec<(usize, Draw)>,
+    x: usize,
+    gap: bool,
+    // Most recent inline emote on this row, for 7TV zero-width modifiers.
+    base: Option<(usize, usize)>,
+}
+
+impl Layout {
+    fn finish(&mut self) {
+        if !self.draws.is_empty() {
+            self.lines.push(std::mem::take(&mut self.draws));
+        }
+        self.x = 0;
+        self.gap = false;
+        self.base = None;
+    }
+
+    fn space(&mut self) {
+        self.gap = self.x > 0;
+    }
+
+    fn place(&mut self, width: usize) -> usize {
+        let gap = if self.gap { TEXT_WIDTH } else { 0 };
+        if self.x + gap + width > CHAT_WIDTH {
+            self.finish();
+        } else {
+            self.x += gap;
+        }
+        self.gap = false;
+        let start = self.x;
+        self.x += width;
+        start
+    }
+
+    fn text(&mut self, mut text: &str, color: Color) {
+        while !text.is_empty() {
+            let end = text
+                .char_indices()
+                .nth(CHAT_WIDTH / TEXT_WIDTH)
+                .map_or(text.len(), |(i, _)| i);
+            let part = &text[..end];
+            let x = self.place(part.chars().count() * TEXT_WIDTH);
+            self.draws.push((x, Draw::Text(part.to_owned(), color)));
+            self.base = None;
+            text = &text[end..];
+        }
+    }
+
+    fn plain(&mut self, mut text: &str, catalog: &Catalog, cache: &Assets) {
+        while !text.is_empty() {
+            let whitespace = text.starts_with(char::is_whitespace);
+            let end = text
+                .find(|c: char| c.is_whitespace() != whitespace)
+                .unwrap_or(text.len());
+            let word = &text[..end];
+            if whitespace {
+                self.space();
+            } else if let Some(def) = catalog.lookup(word) {
+                self.emote(def.key.clone(), word, def.zero_width, cache);
+            } else {
+                self.text(word, INK);
+            }
+            text = &text[end..];
+        }
+    }
+
+    fn emote(&mut self, key: Key, fallback: &str, zero_width: bool, cache: &Assets) {
+        let fallback: String = fallback.chars().take(CHAT_WIDTH / TEXT_WIDTH).collect();
+        let width = cache.peek(&key).map_or_else(
+            || fallback.chars().count().max(1) * TEXT_WIDTH,
+            |asset| asset.size().0,
+        );
+        let stacked = zero_width && self.base.is_some();
+        let x = if let Some((base_x, base_width)) = self.base.filter(|_| stacked) {
+            (base_x + base_width / 2)
+                .saturating_sub(width / 2)
+                .min(CHAT_WIDTH - width)
+        } else {
+            let x = self.place(width);
+            self.base = Some((x, width));
+            x
+        };
+        self.draws.push((
+            x,
+            Draw::Emote {
+                key,
+                fallback,
+                stacked,
+            },
+        ));
+    }
 }
 
 // Stable pseudo-random color per IRC login (case insensitive). A light palette
@@ -418,35 +608,6 @@ fn name_color(name: &str) -> Color {
     COLORS[((hash ^ (hash >> 16)) as usize) % COLORS.len()]
 }
 
-fn split_chars(s: &str, count: usize) -> (String, String) {
-    let end = s.char_indices().nth(count).map_or(s.len(), |(i, _)| i);
-    (s[..end].to_owned(), s[end..].to_owned())
-}
-
-fn wrap(s: &str, width: usize) -> Vec<String> {
-    let chars: Vec<char> = s.chars().collect();
-    let mut lines = Vec::new();
-    let mut start = 0;
-    while start < chars.len() {
-        let limit = (start + width).min(chars.len());
-        let end = if limit == chars.len() || chars[limit].is_whitespace() {
-            limit
-        } else {
-            chars[start..limit]
-                .iter()
-                .rposition(|c| c.is_whitespace())
-                .filter(|p| *p > 0)
-                .map_or(limit, |p| start + p)
-        };
-        lines.push(chars[start..end].iter().collect());
-        start = end;
-        while start < chars.len() && chars[start].is_whitespace() {
-            start += 1;
-        }
-    }
-    lines
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -456,7 +617,15 @@ mod tests {
             opacity: 40,
             ..Settings::default()
         };
-        let panel = chat_panel(&settings, "Ready", &VecDeque::new());
+        let panel = chat_panel(
+            &settings,
+            "Ready",
+            &VecDeque::new(),
+            &Catalog::default(),
+            &Assets::new(),
+            None,
+        )
+        .canvas;
         assert_eq!(panel.pixels[3], 102);
         assert!(panel.pixels.as_chunks::<4>().0.contains(&INK));
     }
@@ -464,8 +633,11 @@ mod tests {
     fn hit_testing_and_wrapping() {
         assert_eq!(hit(28.0, DASH_H as f32 - 100.0), Some(Action::Channel));
         assert_eq!(hit(f32::NAN, 0.0), None);
-        assert_eq!(wrap("ééééé éé", 4), ["éééé", "é éé"]);
-        assert_eq!(wrap("one two three", 7), ["one two", "three"]);
+        let mut layout = Layout::default();
+        layout.text(&"é".repeat(31), INK);
+        layout.finish();
+        assert_eq!(layout.lines.len(), 2);
+        assert!(matches!(&layout.lines[1][0], (0, Draw::Text(s, _)) if s == "é"));
     }
 
     #[test]
@@ -511,11 +683,13 @@ mod tests {
             ..Settings::default()
         };
         let messages = VecDeque::from([
-            ("alice".into(), "one".into()),
-            ("bob".into(), "two".into()),
-            ("carol".into(), "three".into()),
+            Message::new("alice", "one", ""),
+            Message::new("bob", "two", ""),
+            Message::new("carol", "three", ""),
         ]);
-        let shorter = chat_panel(&settings, "Ready", &messages);
+        let catalog = Catalog::default();
+        let assets = Assets::new();
+        let shorter = chat_panel(&settings, "Ready", &messages, &catalog, &assets, None).canvas;
         assert!(
             !shorter
                 .pixels
@@ -524,7 +698,7 @@ mod tests {
                 .contains(&name_color("alice"))
         );
         settings.rows = 8;
-        let taller = chat_panel(&settings, "Ready", &messages);
+        let taller = chat_panel(&settings, "Ready", &messages, &catalog, &assets, None).canvas;
         assert!(
             taller
                 .pixels
@@ -542,5 +716,39 @@ mod tests {
         assert_ne!(name_color("alice"), name_color("bob"));
         assert_ne!(name_color("alice"), name_color("carol"));
         assert_eq!(name_color("alice")[3], 255);
+    }
+
+    #[test]
+    fn inline_emote_alpha_wrapping_and_stacking() {
+        let mut p = [0, 0, 0, 0];
+        over(&mut p, [200, 100, 50, 128]);
+        assert_eq!(p, [200, 100, 50, 128]);
+        let mut assets = Assets::new();
+        let mut catalog = Catalog::default();
+        assets.demo(&mut catalog);
+        let key = |name| catalog.lookup(name).unwrap().key.clone();
+        let mut layout = Layout::default();
+        layout.text(&"a".repeat(29), INK);
+        layout.space();
+        layout.emote(key("DemoStatic"), "DemoStatic", false, &assets);
+        assert_eq!(layout.x, 20); // wrapped as a whole
+        layout.space();
+        layout.emote(key("DemoAnimated"), "DemoAnimated", true, &assets);
+        assert_eq!(layout.x, 20); // zero-width modifier didn't advance
+        assert!(matches!(
+            layout.draws[1],
+            (0, Draw::Emote { stacked: true, .. })
+        ));
+        let msg = Message::new("alice", "DemoStatic DemoAnimated", "");
+        let image = chat_panel(
+            &Settings::default(),
+            "ok",
+            &VecDeque::from([msg]),
+            &catalog,
+            &assets,
+            Some(200),
+        );
+        assert_eq!(image.visible_assets.len(), 2);
+        assert!(image.animated);
     }
 }

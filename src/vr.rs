@@ -1,4 +1,4 @@
-use crate::{Anchor, Offset, ui::Canvas};
+use crate::{Anchor, Offset, ui::Canvas, vulkan};
 use std::{
     ffi::{CString, c_char, c_int, c_uint, c_void},
     io,
@@ -16,6 +16,15 @@ unsafe extern "C" {
         h: c_uint,
     ) -> *mut c_void;
     fn framevr_close(vr: *mut c_void);
+    fn framevr_vk_extensions(
+        vr: *mut c_void,
+        physical: u64,
+        out: *mut c_char,
+        len: c_uint,
+    ) -> c_uint;
+    fn framevr_vk_output(vr: *mut c_void, instance: u64) -> u64;
+    fn framevr_vk_submit(vr: *mut c_void, texture: *const vulkan::Texture) -> c_int;
+    fn framevr_clear_chat(vr: *mut c_void) -> c_int;
     fn framevr_draw(vr: *mut c_void, target: c_int, pixels: *mut u8, w: c_uint, h: c_uint)
     -> c_int;
     fn framevr_pin(
@@ -38,7 +47,11 @@ pub enum Target {
     Dashboard = 1,
     Icon = 2,
 }
-pub struct Vr(NonNull<c_void>);
+pub struct Vr {
+    ptr: NonNull<c_void>,
+    gpu: Option<vulkan::Gpu>,
+    animation_disabled: bool,
+}
 
 impl Vr {
     pub fn open(directory: &Path) -> io::Result<Self> {
@@ -63,7 +76,11 @@ impl Vr {
             )
         };
         NonNull::new(ptr)
-            .map(Self)
+            .map(|ptr| Self {
+                ptr,
+                gpu: None,
+                animation_disabled: false,
+            })
             .ok_or_else(|| io::Error::other("SteamVR overlay setup failed; see OpenVR error above"))
     }
 
@@ -71,7 +88,7 @@ impl Vr {
         debug_assert_eq!(canvas.pixels.len(), canvas.width * canvas.height * 4);
         result(unsafe {
             framevr_draw(
-                self.0.as_ptr(),
+                self.ptr.as_ptr(),
                 target as c_int,
                 canvas.pixels.as_mut_ptr(),
                 canvas.width as u32,
@@ -80,10 +97,82 @@ impl Vr {
         })
     }
 
+    pub fn prepare_animation(&mut self) -> bool {
+        if self.animation_disabled {
+            return false;
+        }
+        if self.gpu.is_some() {
+            return true;
+        }
+        let ptr = self.ptr.as_ptr();
+        let gpu = vulkan::Gpu::open(
+            |physical| {
+                let len = unsafe { framevr_vk_extensions(ptr, physical, std::ptr::null_mut(), 0) };
+                if len == 0 {
+                    return Ok(Vec::new());
+                }
+                if len > 16_384 {
+                    return Err(io::Error::other(
+                        "OpenVR Vulkan extension list is too large",
+                    ));
+                }
+                let mut bytes = vec![0; len as usize];
+                let actual =
+                    unsafe { framevr_vk_extensions(ptr, physical, bytes.as_mut_ptr().cast(), len) };
+                if actual > len {
+                    return Err(io::Error::other("OpenVR Vulkan extension list grew"));
+                }
+                vulkan::parse_extensions(&bytes)
+            },
+            |instance| unsafe { framevr_vk_output(ptr, instance) },
+        );
+        match gpu {
+            Ok(gpu) => {
+                self.gpu = Some(gpu);
+                true
+            }
+            Err(e) => {
+                eprintln!("Animated emotes unavailable; using still frames: {e}");
+                self.animation_disabled = true;
+                false
+            }
+        }
+    }
+
+    pub fn animation_active(&self) -> bool {
+        self.gpu.is_some() && !self.animation_disabled
+    }
+
+    pub fn draw_chat(&mut self, canvas: &mut Canvas) -> io::Result<()> {
+        if self.animation_active() {
+            let ptr = self.ptr.as_ptr();
+            let gpu = self.gpu.as_mut().unwrap();
+            let (width, height) = (canvas.width as u32, canvas.height as u32);
+            let attempt = (|| {
+                if gpu.needs_resize(width, height) {
+                    result(unsafe { framevr_clear_chat(ptr) })?;
+                    gpu.retire()?;
+                }
+                let texture = gpu.upload(width, height, &canvas.pixels)?;
+                result(unsafe { framevr_vk_submit(ptr, &texture) })
+            })();
+            let Err(error) = attempt else {
+                return Ok(());
+            };
+            eprintln!("Animated emotes disabled after Vulkan upload error: {error}");
+            // Keep Vulkan resources alive until VR shutdown even when falling
+            // back: the compositor may still have a reference to the image.
+            self.animation_disabled = true;
+            let _ = unsafe { framevr_clear_chat(ptr) };
+            return Err(error);
+        }
+        self.draw(Target::Chat, canvas)
+    }
+
     pub fn pin(&mut self, anchor: Anchor, offset: Offset, visible: bool) -> io::Result<()> {
         result(unsafe {
             framevr_pin(
-                self.0.as_ptr(),
+                self.ptr.as_ptr(),
                 anchor as c_int,
                 offset.x.into(),
                 offset.y.into(),
@@ -94,7 +183,7 @@ impl Vr {
 
     pub fn poll(&mut self) -> Option<Event> {
         let (mut x, mut y) = (0., 0.);
-        match unsafe { framevr_poll(self.0.as_ptr(), &mut x, &mut y) } {
+        match unsafe { framevr_poll(self.ptr.as_ptr(), &mut x, &mut y) } {
             1 => Some(Event::Quit),
             2 => Some(Event::Click(x, y)),
             _ => None,
@@ -104,7 +193,7 @@ impl Vr {
 
 impl Drop for Vr {
     fn drop(&mut self) {
-        unsafe { framevr_close(self.0.as_ptr()) };
+        unsafe { framevr_close(self.ptr.as_ptr()) };
     }
 }
 

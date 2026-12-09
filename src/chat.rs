@@ -20,7 +20,94 @@ pub const MAX_CHANNEL_LEN: usize = 25;
 #[derive(Debug, PartialEq, Eq)]
 pub enum Event {
     Status(&'static str),
-    Message { name: String, text: String },
+    RoomId(String),
+    Message(Message),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Message {
+    pub name: String,
+    pub text: String,
+    pub emotes: Vec<NativeEmote>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct NativeEmote {
+    pub start: usize,
+    pub end: usize,
+    pub id: String,
+}
+
+impl Message {
+    pub fn new(name: &str, text: &str, tag: &str) -> Self {
+        // /me emote offsets exclude the CTCP ACTION wrapper. Replace controls
+        // rather than deleting them to preserve Twitch's code-point positions.
+        let text = text
+            .strip_prefix("\x01ACTION ")
+            .and_then(|s| s.strip_suffix('\x01'))
+            .unwrap_or(text);
+        let text: String = text
+            .chars()
+            .take(500)
+            .map(|ch| if ch.is_control() { ' ' } else { ch })
+            .collect();
+        let mut emotes = Vec::new();
+        if !tag.is_empty() {
+            let offsets: Vec<_> = text
+                .char_indices()
+                .map(|(i, _)| i)
+                .chain([text.len()])
+                .collect();
+            for (id, ranges) in tag.split('/').filter_map(|group| group.split_once(':')) {
+                if !valid_emote_id(id) {
+                    continue;
+                }
+                for (start, end) in ranges.split(',').filter_map(|range| range.split_once('-')) {
+                    let (Ok(start), Ok(end)) = (start.parse::<usize>(), end.parse::<usize>())
+                    else {
+                        continue;
+                    };
+                    if start <= end && end < offsets.len().saturating_sub(1) {
+                        emotes.push(NativeEmote {
+                            start: offsets[start],
+                            end: offsets[end + 1],
+                            id: id.to_owned(),
+                        });
+                    }
+                }
+            }
+            emotes.sort_unstable_by_key(|entry| (entry.start, entry.end));
+            let mut previous_end = 0;
+            emotes.retain(|entry| {
+                if entry.start < previous_end {
+                    return false;
+                }
+                previous_end = entry.end;
+                true
+            });
+        }
+        Self {
+            name: name
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .take(MAX_CHANNEL_LEN)
+                .collect(),
+            text,
+            emotes,
+        }
+    }
+}
+
+pub fn valid_emote_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 80
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn room_id(id: &str) -> Option<&str> {
+    (!id.is_empty() && id.len() <= 20 && id.bytes().all(|b| b.is_ascii_digit())).then_some(id)
 }
 
 pub struct Chat {
@@ -112,7 +199,7 @@ fn session(
     let nick = 10_000_000 + u32::from_ne_bytes(nonce) % 90_000_000;
     write!(
         conn,
-        "PASS SCHMOOPIIE\r\nNICK justinfan{nick}\r\nJOIN #{room}\r\n"
+        "CAP REQ :twitch.tv/tags twitch.tv/commands\r\nPASS SCHMOOPIIE\r\nNICK justinfan{nick}\r\nJOIN #{room}\r\n"
     )?;
     conn.flush()?;
     conn.sock
@@ -120,6 +207,7 @@ fn session(
     let mut input = [0; 4096];
     let mut line = Vec::with_capacity(1024);
     let mut joined = false;
+    let mut known_room = false;
     let mut last_read = Instant::now();
     while !stop.load(Ordering::Relaxed) {
         if !joined && started.elapsed() > Duration::from_secs(15) {
@@ -168,15 +256,19 @@ fn session(
                         "Twitch rejected the anonymous IRC login or join",
                     ));
                 }
-                Reply::Chat { name, text } => {
-                    let _ = tx.try_send(Event::Message {
-                        name: name
-                            .chars()
-                            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
-                            .take(MAX_CHANNEL_LEN)
-                            .collect(),
-                        text: text.chars().filter(|c| !c.is_control()).take(500).collect(),
-                    });
+                Reply::RoomId(id) if !known_room => {
+                    known_room = tx.try_send(Event::RoomId(id.to_owned())).is_ok();
+                }
+                Reply::Chat {
+                    name,
+                    text,
+                    tag,
+                    room,
+                } => {
+                    if !known_room && let Some(id) = room {
+                        known_room = tx.try_send(Event::RoomId(id.to_owned())).is_ok();
+                    }
+                    let _ = tx.try_send(Event::Message(Message::new(name, text, tag)));
                 }
                 _ => {}
             }
@@ -190,17 +282,28 @@ fn session(
 enum Reply<'a> {
     Ping(&'a str),
     Joined,
-    Chat { name: &'a str, text: &'a str },
+    RoomId(&'a str),
+    Chat {
+        name: &'a str,
+        text: &'a str,
+        tag: &'a str,
+        room: Option<&'a str>,
+    },
     Reconnect,
     Rejected,
     Ignore,
 }
 
 fn parse<'a>(line: &'a str, room: &str) -> Reply<'a> {
-    let line = if line.starts_with('@') {
-        line.split_once(' ').map_or("", |(_, rest)| rest)
+    let (tags, line) = if let Some(tail) = line.strip_prefix('@') {
+        tail.split_once(' ').unwrap_or(("", ""))
     } else {
-        line
+        ("", line)
+    };
+    let tag = |key: &str| {
+        tags.split(';')
+            .filter_map(|pair| pair.split_once('='))
+            .find_map(|(k, v)| (k == key).then_some(v))
     };
     let (prefix, rest) = if let Some(tail) = line.strip_prefix(':') {
         tail.split_once(' ').unwrap_or(("", ""))
@@ -221,12 +324,20 @@ fn parse<'a>(line: &'a str, room: &str) -> Reply<'a> {
         {
             Reply::Rejected
         }
+        "ROOMSTATE" if args.split(' ').next().is_some_and(target_matches) => tag("room-id")
+            .and_then(room_id)
+            .map_or(Reply::Ignore, Reply::RoomId),
         "PRIVMSG" => {
             if let Some((target, text)) = args.split_once(" :")
                 && target_matches(target)
                 && let Some((name, _)) = prefix.split_once('!')
             {
-                return Reply::Chat { name, text };
+                return Reply::Chat {
+                    name,
+                    text,
+                    tag: tag("emotes").unwrap_or_default(),
+                    room: tag("room-id").and_then(room_id),
+                };
             }
             Reply::Ignore
         }
@@ -267,7 +378,9 @@ mod tests {
             parse("@foo=bar :name!name@host PRIVMSG #X :hi : chat", "x"),
             Reply::Chat {
                 name: "name",
-                text: "hi : chat"
+                text: "hi : chat",
+                tag: "",
+                room: None,
             }
         );
         assert_eq!(
@@ -278,6 +391,46 @@ mod tests {
         assert_eq!(
             parse(":tmi.twitch.tv NOTICE * :Login authentication failed", "x"),
             Reply::Rejected
+        );
+    }
+
+    #[test]
+    fn parses_native_emotes_and_room_ids_with_unicode_and_actions() {
+        assert_eq!(
+            parse("@room-id=12826;slow=0 :tmi.twitch.tv ROOMSTATE #x", "x"),
+            Reply::RoomId("12826")
+        );
+        assert_eq!(
+            parse(
+                "@room-id=123;emotes=25:2-6 :alice!a@h PRIVMSG #x :😀 Kappa",
+                "x"
+            ),
+            Reply::Chat {
+                name: "alice",
+                text: "😀 Kappa",
+                tag: "25:2-6",
+                room: Some("123")
+            }
+        );
+        let msg = Message::new(
+            "alice",
+            "\x01ACTION 😀 Kappa Hi Pog\x01",
+            "25:2-6,999-1000/emotesv2_ab:11-13/..bad:0-0/55:5-8",
+        );
+        assert_eq!(msg.emotes.len(), 2);
+        assert_eq!(
+            (
+                &msg.text[msg.emotes[0].start..msg.emotes[0].end],
+                msg.emotes[0].id.as_str()
+            ),
+            ("Kappa", "25")
+        );
+        assert_eq!(
+            (
+                &msg.text[msg.emotes[1].start..msg.emotes[1].end],
+                msg.emotes[1].id.as_str()
+            ),
+            ("Pog", "emotesv2_ab")
         );
     }
 }
