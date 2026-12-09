@@ -1,4 +1,4 @@
-use crate::{Settings, chat::MAX_CHANNEL_LEN};
+use crate::{Anchor, Settings, chat::MAX_CHANNEL_LEN};
 use font8x8::{BASIC_FONTS, GREEK_FONTS, LATIN_FONTS, UnicodeFonts};
 use std::collections::VecDeque;
 
@@ -84,8 +84,13 @@ impl Canvas {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     Channel,
-    Left,
-    Right,
+    Anchor(Anchor),
+    Placement,
+    Back,
+    OffsetX(i16),
+    OffsetY(i16),
+    ResetOffset,
+    Rows(i8),
     Dimmer,
     Brighter,
     Toggle,
@@ -102,14 +107,27 @@ struct Rect {
 const fn r(x: usize, y: usize, w: usize, h: usize) -> Rect {
     Rect { x, y, w, h }
 }
-const CONTROLS: [(Action, Rect); 7] = [
+const CONTROLS: [(Action, Rect); 9] = [
     (Action::Channel, r(24, 94, 592, 44)),
-    (Action::Left, r(208, 153, 194, 40)),
-    (Action::Right, r(422, 153, 194, 40)),
+    (Action::Anchor(Anchor::Left), r(154, 153, 144, 40)),
+    (Action::Anchor(Anchor::Right), r(312, 153, 144, 40)),
+    (Action::Anchor(Anchor::Head), r(470, 153, 146, 40)),
     (Action::Dimmer, r(256, 208, 68, 40)),
     (Action::Brighter, r(548, 208, 68, 40)),
-    (Action::Toggle, r(24, 280, 286, 40)),
-    (Action::Quit, r(330, 280, 286, 40)),
+    (Action::Placement, r(24, 280, 184, 40)),
+    (Action::Toggle, r(222, 280, 188, 40)),
+    (Action::Quit, r(424, 280, 192, 40)),
+];
+
+const PLACEMENT: [(Action, Rect, &str); 8] = [
+    (Action::OffsetX(-2), r(256, 92, 68, 40), "-"),
+    (Action::OffsetX(2), r(548, 92, 68, 40), "+"),
+    (Action::OffsetY(-2), r(256, 145, 68, 40), "-"),
+    (Action::OffsetY(2), r(548, 145, 68, 40), "+"),
+    (Action::Rows(-1), r(256, 198, 68, 40), "-"),
+    (Action::Rows(1), r(548, 198, 68, 40), "+"),
+    (Action::ResetOffset, r(24, 280, 286, 40), "Reset offsets"),
+    (Action::Back, r(330, 280, 286, 40), "Back"),
 ];
 
 impl Rect {
@@ -133,7 +151,7 @@ pub fn dashboard(settings: &Settings, status: &str) -> Canvas {
     c.rect(0, 0, DASH_W, 4, BORDER);
     c.text(24, 24, 3, "Twitch Chat", INK);
     c.text(24, 68, 2, "Channel", ACCENT);
-    c.text(24, 165, 2, "Hand", ACCENT);
+    c.text(24, 165, 2, "Anchor", ACCENT);
     c.text(24, 220, 2, "Background", ACCENT);
     c.text(24, 261, 1, status, MUTED);
     c.text(400, 220, 2, &format!("{}%", settings.opacity), INK);
@@ -145,15 +163,55 @@ pub fn dashboard(settings: &Settings, status: &str) -> Canvas {
     for (action, rect) in CONTROLS {
         let (label, active) = match action {
             Action::Channel => (channel.as_str(), false),
-            Action::Left => ("Left", !settings.right),
-            Action::Right => ("Right", settings.right),
+            Action::Anchor(anchor) => (anchor.label(), settings.anchor == anchor),
+            Action::Placement => ("Placement", false),
             Action::Dimmer => ("-", false),
             Action::Brighter => ("+", false),
-            Action::Toggle if settings.visible => ("Hide wrist panel", true),
-            Action::Toggle => ("Show wrist panel", false),
+            Action::Toggle if settings.visible => ("Hide chat", true),
+            Action::Toggle => ("Show chat", false),
             Action::Quit => ("Quit app", false),
+            _ => unreachable!("placement action on dashboard"),
         };
         c.button(rect, label, active);
+    }
+    c
+}
+
+pub fn placement_hit(x: f32, vr_y: f32) -> Option<Action> {
+    PLACEMENT
+        .iter()
+        .find_map(|(action, r, _)| r.contains(x, vr_y).then_some(*action))
+}
+
+pub fn placement(settings: &Settings) -> Canvas {
+    let mut c = Canvas::new(DASH_W, DASH_H, [24, 19, 35, 255]);
+    c.rect(0, 0, DASH_W, 4, BORDER);
+    c.text(24, 20, 3, "Placement", INK);
+    c.text(
+        24,
+        60,
+        2,
+        &format!("{} anchor", settings.anchor.label()),
+        MUTED,
+    );
+    let offset = settings.offset();
+    for (y, name, value) in [
+        (104, "X offset", format!("{:+} cm", offset.x)),
+        (157, "Y offset", format!("{:+} cm", offset.y)),
+        (210, "Chat height", format!("{} lines", settings.rows)),
+    ] {
+        c.text(24, y, 2, name, ACCENT);
+        c.text(356, y, 2, &value, INK);
+    }
+    c.text(
+        24,
+        258,
+        1,
+        "Offsets are saved per anchor. Height applies to all anchors.",
+        MUTED,
+    );
+    for (action, rect, label) in PLACEMENT {
+        c.button(rect, label, action == Action::Back);
     }
     c
 }
@@ -265,10 +323,17 @@ pub fn icon() -> Canvas {
     c
 }
 
-pub fn wrist(settings: &Settings, status: &str, messages: &VecDeque<(String, String)>) -> Canvas {
+pub fn chat_panel(
+    settings: &Settings,
+    status: &str,
+    messages: &VecDeque<(String, String)>,
+) -> Canvas {
+    const LINE_HEIGHT: usize = 21;
+    let row_count = usize::from(settings.rows);
+    let height = 84 + row_count * LINE_HEIGHT;
     let mut c = Canvas::new(
         512,
-        252,
+        height,
         [17, 12, 26, (u16::from(settings.opacity) * 255 / 100) as u8],
     );
     c.rect(16, 43, 480, 2, BORDER);
@@ -286,17 +351,17 @@ pub fn wrist(settings: &Settings, status: &str, messages: &VecDeque<(String, Str
     if !settings.channel.is_empty() {
         c.text(88, 15, 2, &format!("#{}", settings.channel), INK);
     }
-    c.text(16, 230, 1, status, INK);
-    const ROWS: usize = 8;
+    c.text(16, height - 22, 1, status, INK);
     let mut lines = VecDeque::new();
     for (name, text) in messages {
         let prefix = format!("{name}: ");
         let prefix_length = prefix.chars().count();
+        let color = name_color(name);
         for (i, line) in wrap(&format!("{prefix}{text}"), 30).into_iter().enumerate() {
-            if lines.len() == ROWS {
+            if lines.len() == row_count {
                 lines.pop_front();
             }
-            lines.push_back((line, if i == 0 { prefix_length } else { 0 }));
+            lines.push_back((line, if i == 0 { prefix_length } else { 0 }, color));
         }
     }
     if lines.is_empty() {
@@ -312,18 +377,45 @@ pub fn wrist(settings: &Settings, status: &str, messages: &VecDeque<(String, Str
             INK,
         );
     }
-    for (row, (line, prefix)) in lines.into_iter().enumerate() {
+    for (row, (line, prefix, color)) in lines.into_iter().enumerate() {
         let (first, rest): (String, String) = split_chars(&line, prefix);
-        c.text(16, 56 + row * 21, 2, &first, ACCENT);
+        c.text(16, 56 + row * LINE_HEIGHT, 2, &first, color);
         c.text(
             16 + first.chars().count() * 16,
-            56 + row * 21,
+            56 + row * LINE_HEIGHT,
             2,
             &rest,
             INK,
         );
     }
     c
+}
+
+// Stable pseudo-random color per IRC login (case insensitive). A light palette
+// keeps the name readable over the default dark, translucent background.
+fn name_color(name: &str) -> Color {
+    const COLORS: [Color; 16] = [
+        [255, 167, 193, 255],
+        [255, 193, 133, 255],
+        [255, 225, 123, 255],
+        [225, 242, 142, 255],
+        [187, 244, 136, 255],
+        [155, 237, 180, 255],
+        [137, 233, 206, 255],
+        [133, 228, 240, 255],
+        [149, 211, 253, 255],
+        [165, 181, 255, 255],
+        [199, 170, 255, 255],
+        [224, 167, 246, 255],
+        [251, 156, 231, 255],
+        [254, 158, 158, 255],
+        [252, 227, 171, 255],
+        [174, 220, 220, 255],
+    ];
+    let hash = name.bytes().fold(0x811c9dc5u32, |hash, byte| {
+        (hash ^ u32::from(byte.to_ascii_lowercase())).wrapping_mul(0x01000193)
+    });
+    COLORS[((hash ^ (hash >> 16)) as usize) % COLORS.len()]
 }
 
 fn split_chars(s: &str, count: usize) -> (String, String) {
@@ -364,7 +456,7 @@ mod tests {
             opacity: 40,
             ..Settings::default()
         };
-        let panel = wrist(&settings, "Ready", &VecDeque::new());
+        let panel = chat_panel(&settings, "Ready", &VecDeque::new());
         assert_eq!(panel.pixels[3], 102);
         assert!(panel.pixels.as_chunks::<4>().0.contains(&INK));
     }
@@ -405,5 +497,50 @@ mod tests {
         );
         editor.press(EditKey::Character(b'\n'));
         assert_eq!(editor.press(EditKey::Save), EditResult::Save(String::new()));
+    }
+
+    #[test]
+    fn layout_controls_and_panel_height() {
+        let y = |px: f32| DASH_H as f32 - px;
+        assert_eq!(hit(490., y(160.)), Some(Action::Anchor(Anchor::Head)));
+        assert_eq!(placement_hit(556., y(100.)), Some(Action::OffsetX(2)));
+        assert_eq!(placement_hit(270., y(153.)), Some(Action::OffsetY(-2)));
+        assert_eq!(placement_hit(552., y(206.)), Some(Action::Rows(1)));
+        let mut settings = Settings {
+            rows: 2,
+            ..Settings::default()
+        };
+        let messages = VecDeque::from([
+            ("alice".into(), "one".into()),
+            ("bob".into(), "two".into()),
+            ("carol".into(), "three".into()),
+        ]);
+        let shorter = chat_panel(&settings, "Ready", &messages);
+        assert!(
+            !shorter
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .contains(&name_color("alice"))
+        );
+        settings.rows = 8;
+        let taller = chat_panel(&settings, "Ready", &messages);
+        assert!(
+            taller
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .contains(&name_color("alice"))
+        );
+        assert_eq!(taller.width, shorter.width);
+        assert_eq!(taller.height - shorter.height, 6 * 21);
+    }
+
+    #[test]
+    fn username_colors_vary_but_are_stable_and_opaque() {
+        assert_eq!(name_color("Alice"), name_color("alice"));
+        assert_ne!(name_color("alice"), name_color("bob"));
+        assert_ne!(name_color("alice"), name_color("carol"));
+        assert_eq!(name_color("alice")[3], 255);
     }
 }

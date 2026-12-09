@@ -14,10 +14,55 @@ use std::{
 };
 use vr::Target;
 
+// The discriminants are also used by the native OpenVR bridge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i32)]
+enum Anchor {
+    Left = 0,
+    Right = 1,
+    Head = 2,
+}
+
+impl Anchor {
+    const ALL: [Self; 3] = [Self::Left, Self::Right, Self::Head];
+
+    fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|anchor| anchor.key() == value)
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Head => "head",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Left => "Left",
+            Self::Right => "Right",
+            Self::Head => "Head",
+        }
+    }
+}
+
+const MIN_ROWS: u8 = 2;
+const MAX_ROWS: u8 = 18;
+const MAX_OFFSET_CM: i16 = 60;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Offset {
+    x: i16,
+    y: i16,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct Settings {
     channel: String,
-    right: bool,
+    anchor: Anchor,
+    offsets: [Offset; 3],
+    rows: u8,
     opacity: u8,
     visible: bool,
 }
@@ -26,7 +71,9 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             channel: String::new(),
-            right: false,
+            anchor: Anchor::Left,
+            offsets: [Offset::default(); 3],
+            rows: 8,
             opacity: 72,
             visible: true,
         }
@@ -49,8 +96,17 @@ impl Settings {
                 Some(("channel", value)) => {
                     settings.channel = chat::channel(value).unwrap_or_default()
                 }
-                Some(("hand", "right")) => settings.right = true,
-                Some(("hand", "left")) => settings.right = false,
+                // Read the old hand=left/right setting when upgrading.
+                Some(("anchor" | "hand", value)) => {
+                    if let Some(anchor) = Anchor::parse(value) {
+                        settings.anchor = anchor;
+                    }
+                }
+                Some(("rows", value)) => {
+                    if let Ok(n) = rows(value) {
+                        settings.rows = n;
+                    }
+                }
                 Some(("opacity", value)) => {
                     if let Ok(percent) = opacity(value) {
                         settings.opacity = percent;
@@ -58,20 +114,50 @@ impl Settings {
                 }
                 Some(("visible", "false")) => settings.visible = false,
                 Some(("visible", "true")) => settings.visible = true,
-                _ => {}
+                Some((key, value)) => {
+                    if let Some((anchor, axis)) = key.split_once('_')
+                        && let Some(anchor) = Anchor::parse(anchor)
+                        && let Ok(cm) = value.parse::<i16>()
+                        && (-MAX_OFFSET_CM..=MAX_OFFSET_CM).contains(&cm)
+                    {
+                        let offset = &mut settings.offsets[anchor as usize];
+                        match axis {
+                            "x_cm" => offset.x = cm,
+                            "y_cm" => offset.y = cm,
+                            _ => {}
+                        }
+                    }
+                }
+                None => {}
             }
         }
         settings
     }
 
+    fn offset(&self) -> Offset {
+        self.offsets[self.anchor as usize]
+    }
+
+    fn offset_mut(&mut self) -> &mut Offset {
+        &mut self.offsets[self.anchor as usize]
+    }
+
     fn encode(&self) -> String {
-        format!(
-            "channel={}\nhand={}\nopacity={}\nvisible={}\n",
+        use std::fmt::Write as _;
+        let mut text = format!(
+            "channel={}\nanchor={}\nrows={}\nopacity={}\nvisible={}\n",
             self.channel,
-            if self.right { "right" } else { "left" },
+            self.anchor.key(),
+            self.rows,
             self.opacity,
-            self.visible
-        )
+            self.visible,
+        );
+        for anchor in Anchor::ALL {
+            let key = anchor.key();
+            let Offset { x, y } = self.offsets[anchor as usize];
+            writeln!(text, "{key}_x_cm={x}\n{key}_y_cm={y}").unwrap();
+        }
+        text
     }
 
     fn save(&self, path: &Path) -> io::Result<()> {
@@ -102,6 +188,14 @@ fn opacity(value: &str) -> io::Result<u8> {
         .ok_or_else(|| io::Error::other("opacity must be 0 through 100"))
 }
 
+fn rows(value: &str) -> io::Result<u8> {
+    value
+        .parse()
+        .ok()
+        .filter(|n| (MIN_ROWS..=MAX_ROWS).contains(n))
+        .ok_or_else(|| io::Error::other(format!("rows must be {MIN_ROWS} through {MAX_ROWS}")))
+}
+
 fn channel_or_error(value: &str) -> io::Result<String> {
     chat::channel(value).ok_or_else(|| {
         io::Error::other("use a Twitch login (letters, digits or underscore; max 25 characters)")
@@ -116,7 +210,7 @@ fn config_home() -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::other("no home directory"))
 }
 
-const HELP: &str = "Usage: steamframe-twitchchat [--channel LOGIN] [--hand left|right] [--opacity 0..100] [--demo]\n       steamframe-twitchchat --probe LOGIN\n\nSet a channel, left/right hand, or background opacity (saved on launch).\n--demo uses sample text without contacting Twitch. --probe tests anonymous TLS IRC without SteamVR.";
+const HELP: &str = "Usage: steamframe-twitchchat [--channel LOGIN] [--anchor left|right|head] [--rows 2..18] [--opacity 0..100] [--demo]\n       steamframe-twitchchat --probe LOGIN\n\nSet a channel, attachment, panel height, or opacity (saved on launch).\n--demo uses sample text without contacting Twitch. --probe tests anonymous TLS IRC without SteamVR.";
 
 fn main() -> ExitCode {
     if let Err(error) = run() {
@@ -141,19 +235,20 @@ fn run() -> io::Result<()> {
                 return Ok(());
             }
             "--demo" => demo = true,
-            "--channel" | "--hand" | "--opacity" | "--probe" => {
+            "--channel" | "--anchor" | "--hand" | "--rows" | "--opacity" | "--probe" => {
                 let value = args
                     .next()
                     .filter(|v| !v.starts_with("--"))
                     .ok_or_else(|| io::Error::other(format!("missing value for {arg}")))?;
                 match arg.as_str() {
                     "--channel" => overrides.push(("channel", channel_or_error(&value)?)),
-                    "--hand" => {
-                        if value != "left" && value != "right" {
-                            return Err(io::Error::other("hand must be left or right"));
-                        }
-                        overrides.push(("hand", value));
+                    "--anchor" | "--hand" => {
+                        let Some(anchor) = Anchor::parse(&value) else {
+                            return Err(io::Error::other("anchor must be left, right or head"));
+                        };
+                        overrides.push(("anchor", anchor.key().to_owned()));
                     }
+                    "--rows" => overrides.push(("rows", rows(&value)?.to_string())),
                     "--opacity" => overrides.push(("opacity", opacity(&value)?.to_string())),
                     "--probe" => {
                         let channel = channel_or_error(&value)?;
@@ -224,22 +319,27 @@ fn overlay(bundle: &Path, config: &Path, mut settings: Settings, demo: bool) -> 
     let mut client = start_chat(&settings, demo);
     let mut status = startup_status(&settings, demo);
     let mut notice = None;
-    let mut wrist_dirty = true;
+    let mut chat_dirty = true;
     let mut dash_dirty = true;
-    let mut wrist_ready = false;
+    let mut chat_ready = false;
     let mut editor: Option<ui::ChannelEditor> = None;
+    let mut placement = false;
     let mut last_upload = None;
     let mut last_pin = None;
     let mut upload_errors = 0;
     if demo {
-        messages.push_back((
-            "hello_frame".into(),
-            "Hey chat! This is a local demo.".into(),
-        ));
-        messages.push_back((
-            "wrist_test".into(),
-            "Try swapping hands in the SteamVR dashboard.".into(),
-        ));
+        for (name, text) in [
+            ("hello_frame", "Hey chat!"),
+            ("moonbase", "Hello from the Moon."),
+            ("wrist_test", "Try the Placement menu."),
+            ("pixelpilot", "Switch hands or try Head."),
+            ("moonbase", "I like it a little lower."),
+            ("hello_frame", "Make the panel taller to fit more chat."),
+            ("jadefox", "Same username, same color!"),
+            ("wrist_test", "Demo mode - no network."),
+        ] {
+            messages.push_back((name.into(), text.into()));
+        }
     }
     'app: loop {
         for _ in 0..64 {
@@ -265,35 +365,59 @@ fn overlay(bundle: &Path, config: &Path, mut settings: Settings, demo: bool) -> 
                                         }
                                         client = start_chat(&settings, demo);
                                         status = startup_status(&settings, demo);
-                                        wrist_dirty = true;
+                                        chat_dirty = true;
                                         change = true;
                                     }
                                 }
                             }
                         }
-                    } else if let Some(action) = ui::hit(x, y) {
+                    } else if let Some(action) = if placement {
+                        ui::placement_hit(x, y)
+                    } else {
+                        ui::hit(x, y)
+                    } {
                         notice = None;
                         dash_dirty = true;
                         match action {
                             Action::Channel => {
                                 editor = Some(ui::ChannelEditor::new(&settings.channel));
                             }
-                            Action::Left => {
-                                settings.right = false;
+                            Action::Anchor(anchor) => {
+                                settings.anchor = anchor;
                                 change = true;
                             }
-                            Action::Right => {
-                                settings.right = true;
+                            Action::Placement => placement = true,
+                            Action::Back => placement = false,
+                            Action::OffsetX(delta) => {
+                                let offset = settings.offset_mut();
+                                offset.x = (offset.x + delta).clamp(-MAX_OFFSET_CM, MAX_OFFSET_CM);
+                                change = true;
+                            }
+                            Action::OffsetY(delta) => {
+                                let offset = settings.offset_mut();
+                                offset.y = (offset.y + delta).clamp(-MAX_OFFSET_CM, MAX_OFFSET_CM);
+                                change = true;
+                            }
+                            Action::ResetOffset => {
+                                *settings.offset_mut() = Offset::default();
+                                change = true;
+                            }
+                            Action::Rows(delta) => {
+                                settings.rows = settings
+                                    .rows
+                                    .saturating_add_signed(delta)
+                                    .clamp(MIN_ROWS, MAX_ROWS);
+                                chat_dirty = true;
                                 change = true;
                             }
                             Action::Dimmer => {
                                 settings.opacity = settings.opacity.saturating_sub(10);
-                                wrist_dirty = true;
+                                chat_dirty = true;
                                 change = true;
                             }
                             Action::Brighter => {
                                 settings.opacity = (settings.opacity + 10).min(100);
-                                wrist_dirty = true;
+                                chat_dirty = true;
                                 change = true;
                             }
                             Action::Toggle => {
@@ -319,7 +443,7 @@ fn overlay(bundle: &Path, config: &Path, mut settings: Settings, demo: bool) -> 
                     chat::Event::Status(new) if status != new => {
                         status = new;
                         dash_dirty = true;
-                        wrist_dirty = true;
+                        chat_dirty = true;
                     }
                     chat::Event::Status(_) => {}
                     chat::Event::Message { name, text } => {
@@ -327,7 +451,7 @@ fn overlay(bundle: &Path, config: &Path, mut settings: Settings, demo: bool) -> 
                             messages.pop_front();
                         }
                         messages.push_back((name, text));
-                        wrist_dirty = true;
+                        chat_dirty = true;
                     }
                 }
             }
@@ -335,21 +459,25 @@ fn overlay(bundle: &Path, config: &Path, mut settings: Settings, demo: bool) -> 
         if dash_dirty {
             let mut canvas = match &editor {
                 Some(editor) => ui::editor(editor),
+                None if placement => ui::placement(&settings),
                 None => ui::dashboard(&settings, notice.unwrap_or(status)),
             };
             vr.draw(Target::Dashboard, &mut canvas)?;
             dash_dirty = false;
         }
         if settings.visible
-            && wrist_dirty
+            && chat_dirty
             && last_upload.is_none_or(|t: Instant| t.elapsed() >= Duration::from_millis(750))
         {
             last_upload = Some(Instant::now());
-            match vr.draw(Target::Wrist, &mut ui::wrist(&settings, status, &messages)) {
+            match vr.draw(
+                Target::Chat,
+                &mut ui::chat_panel(&settings, status, &messages),
+            ) {
                 Ok(()) => {
                     upload_errors = 0;
-                    wrist_ready = true;
-                    wrist_dirty = false;
+                    chat_ready = true;
+                    chat_dirty = false;
                 }
                 Err(error) => {
                     upload_errors += 1;
@@ -360,7 +488,11 @@ fn overlay(bundle: &Path, config: &Path, mut settings: Settings, demo: bool) -> 
             }
         }
         if last_pin.is_none_or(|t: Instant| t.elapsed() >= Duration::from_millis(100)) {
-            vr.pin(settings.right, settings.visible && wrist_ready)?;
+            vr.pin(
+                settings.anchor,
+                settings.offset(),
+                settings.visible && chat_ready,
+            )?;
             last_pin = Some(Instant::now());
         }
         thread::sleep(Duration::from_millis(20));
@@ -390,10 +522,31 @@ mod tests {
         let cfg = Settings::parse("channel=#FOO_1\nopacity=0\nhand=right\nvisible=false\n");
         assert_eq!(cfg.channel, "foo_1");
         assert_eq!(cfg.opacity, 0);
-        assert!(cfg.right && !cfg.visible);
+        assert_eq!(cfg.anchor, Anchor::Right);
+        assert!(!cfg.visible);
         assert_eq!(Settings::parse(&cfg.encode()), cfg);
         assert_eq!(
             Settings::parse("opacity=150\nchannel=bad user"),
+            Settings::default()
+        );
+    }
+
+    #[test]
+    fn placement_settings_are_per_anchor_and_bounded() {
+        let mut cfg = Settings::parse(
+            "anchor=head\nleft_x_cm=-8\nright_y_cm=4\nhead_x_cm=6\nhead_y_cm=-60\nrows=18\n",
+        );
+        assert_eq!(cfg.anchor, Anchor::Head);
+        assert_eq!(cfg.offset(), Offset { x: 6, y: -60 });
+        assert_eq!(cfg.rows, MAX_ROWS);
+        cfg.anchor = Anchor::Left;
+        assert_eq!(cfg.offset(), Offset { x: -8, y: 0 });
+        cfg.offset_mut().y = 2;
+        cfg.anchor = Anchor::Right;
+        assert_eq!(cfg.offset(), Offset { x: 0, y: 4 });
+        assert_eq!(Settings::parse(&cfg.encode()), cfg);
+        assert_eq!(
+            Settings::parse("anchor=unknown\nrows=19\nleft_x_cm=61\n"),
             Settings::default()
         );
     }

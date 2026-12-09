@@ -14,8 +14,11 @@ struct framevr {
     struct VR_IVROverlay_FnTable *overlay;
     VROverlayHandle_t panel, dashboard, icon;
     TrackedDeviceIndex_t last_device;
-    int last_hand, showing;
+    int last_anchor, last_x_cm, last_y_cm, showing;
 };
+
+// Keep this mapping in sync with the Rust Anchor enum.
+enum { ANCHOR_LEFT = 0, ANCHOR_RIGHT = 1, ANCHOR_HEAD = 2 };
 
 static const char app_key[] = "dev.kasama.steamframe-twitchchat";
 static volatile sig_atomic_t stopping;
@@ -62,7 +65,7 @@ struct framevr *framevr_open(const char *library, const char *manifest, const ch
     }
     struct framevr *vr = calloc(1, sizeof(*vr));
     if (!vr) return NULL;
-    vr->last_hand = -1;
+    vr->last_anchor = -1;
     vr->lib = dlopen(library, RTLD_NOW | RTLD_LOCAL);
     if (!vr->lib) { fprintf(stderr, "OpenVR load: %s\n", dlerror()); goto fail; }
     uint32_t (*init)(EVRInitError *, EVRApplicationType, const char *) = dlsym(vr->lib, "VR_InitInternal2");
@@ -87,7 +90,7 @@ struct framevr *framevr_open(const char *library, const char *manifest, const ch
     if (app_error) { fprintf(stderr, "OpenVR manifest/identity: %d\n", app_error); goto fail; }
 
     struct VR_IVROverlay_FnTable *o = vr->overlay;
-    if (check(vr, o->CreateOverlay("dev.kasama.steamframe-twitchchat.wrist", "Twitch Chat Wrist", &vr->panel), "CreateOverlay") ||
+    if (check(vr, o->CreateOverlay("dev.kasama.steamframe-twitchchat.wrist", "Twitch Chat Panel", &vr->panel), "CreateOverlay") ||
         check(vr, o->SetOverlayWidthInMeters(vr->panel, 0.22f), "Set panel width") ||
         check(vr, o->SetOverlayFlag(vr->panel, VROverlayFlags_IgnoreTextureAlpha, false), "Honor texture alpha") ||
         check(vr, o->SetOverlayFlag(vr->panel, VROverlayFlags_IsPremultiplied, false), "Set straight alpha") ||
@@ -112,11 +115,12 @@ int framevr_draw(struct framevr *vr, int target, uint8_t *pixels, unsigned w, un
     return check(vr, vr->overlay->SetOverlayRaw(overlay, pixels, w, h, 4), "SetOverlayRaw");
 }
 
-int framevr_pin(struct framevr *vr, int hand, int visible) {
+int framevr_pin(struct framevr *vr, int anchor, int x_cm, int y_cm, int visible) {
     TrackedDeviceIndex_t device = k_unTrackedDeviceIndexInvalid;
     if (visible) {
-        device = vr->system->GetTrackedDeviceIndexForControllerRole(hand == 0
-            ? ETrackedControllerRole_TrackedControllerRole_LeftHand : ETrackedControllerRole_TrackedControllerRole_RightHand);
+        device = anchor == ANCHOR_HEAD ? k_unTrackedDeviceIndex_Hmd
+            : vr->system->GetTrackedDeviceIndexForControllerRole(anchor == ANCHOR_LEFT
+                ? ETrackedControllerRole_TrackedControllerRole_LeftHand : ETrackedControllerRole_TrackedControllerRole_RightHand);
         if (device < k_unMaxTrackedDeviceCount) {
             TrackedDevicePose_t poses[k_unMaxTrackedDeviceCount];
             vr->system->GetDeviceToAbsoluteTrackingPose(ETrackingUniverseOrigin_TrackingUniverseStanding, 0, poses, k_unMaxTrackedDeviceCount);
@@ -124,28 +128,41 @@ int framevr_pin(struct framevr *vr, int hand, int visible) {
         } else visible = 0;
     }
     if (!visible) {
-        vr->last_hand = -1;
+        vr->last_anchor = -1;
         if (!vr->showing) return 0;
-        int error = check(vr, vr->overlay->HideOverlay(vr->panel), "Hide wrist panel");
+        int error = check(vr, vr->overlay->HideOverlay(vr->panel), "Hide chat panel");
         if (!error) vr->showing = 0;
         return error;
     }
-    if (vr->last_hand != hand || vr->last_device != device) {
-        // Starting offsets for the Frame controller grip pose; tune on hardware.
-        // Rotate -55 degrees about local X and +/-20 degrees about Y.
-        const float sy = hand == 0 ? 0.342020f : -0.342020f;
+    const int changed_device = vr->last_anchor != anchor || vr->last_device != device;
+    if (changed_device || vr->last_x_cm != x_cm || vr->last_y_cm != y_cm) {
+        const bool head = anchor == ANCHOR_HEAD;
+        const float x = x_cm * 0.01f, y = y_cm * 0.01f;
+        // Use the headset's axes in head mode and the controller's grip axes otherwise.
+        // Start below eye level in head mode and keep the existing hand calibration.
+        const float sy = anchor == ANCHOR_LEFT ? 0.342020f : -0.342020f;
         const float cy = 0.939693f, sx = -0.819152f, cx = 0.573576f;
-        HmdMatrix34_t pose = {{{cy, sy * sx, sy * cx, 0},
-                               {0, cx, -sx, 0.10f},
-                               {-sy, cy * sx, cy * cx, -0.15f}}};
-        int error = check(vr, vr->overlay->SetOverlayTransformTrackedDeviceRelative(vr->panel, device, &pose), "Pin wrist panel");
+        HmdMatrix34_t pose = head
+            ? (HmdMatrix34_t){{{1, 0, 0, x}, {0, 1, 0, y - 0.23f}, {0, 0, 1, -0.80f}}}
+            : (HmdMatrix34_t){{{cy, sy * sx, sy * cx, x}, {0, cx, -sx, y + 0.10f}, {-sy, cy * sx, cy * cx, -0.15f}}};
+        // The headset panel sits farther away, so make it wider to keep text legible.
+        if (vr->last_anchor != anchor) {
+            int error = check(vr, vr->overlay->SetOverlayWidthInMeters(vr->panel, head ? 0.44f : 0.22f), "Set panel width");
+            if (error) return error;
+        }
+        int error = check(vr, vr->overlay->SetOverlayTransformTrackedDeviceRelative(vr->panel, device, &pose), "Pin chat panel");
         if (error) return error;
-        vr->last_hand = hand;
+        vr->last_anchor = anchor;
         vr->last_device = device;
-        fprintf(stderr, "Wrist panel attached to %s controller (device %u)\n", hand ? "right" : "left", device);
+        vr->last_x_cm = x_cm;
+        vr->last_y_cm = y_cm;
+        if (changed_device) {
+            const char *label = head ? "head" : anchor == ANCHOR_LEFT ? "left controller" : "right controller";
+            fprintf(stderr, "Chat panel attached to %s (device %u)\n", label, device);
+        }
     }
     if (vr->showing) return 0;
-    int error = check(vr, vr->overlay->ShowOverlay(vr->panel), "Show wrist panel");
+    int error = check(vr, vr->overlay->ShowOverlay(vr->panel), "Show chat panel");
     if (!error) vr->showing = 1;
     return error;
 }

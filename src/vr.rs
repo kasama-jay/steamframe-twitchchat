@@ -1,4 +1,4 @@
-use crate::ui::Canvas;
+use crate::{Anchor, Offset, ui::Canvas};
 use std::{
     ffi::{CString, c_char, c_int, c_uint, c_void},
     io,
@@ -18,7 +18,13 @@ unsafe extern "C" {
     fn framevr_close(vr: *mut c_void);
     fn framevr_draw(vr: *mut c_void, target: c_int, pixels: *mut u8, w: c_uint, h: c_uint)
     -> c_int;
-    fn framevr_pin(vr: *mut c_void, hand: c_int, visible: c_int) -> c_int;
+    fn framevr_pin(
+        vr: *mut c_void,
+        anchor: c_int,
+        x_cm: c_int,
+        y_cm: c_int,
+        visible: c_int,
+    ) -> c_int;
     fn framevr_poll(vr: *mut c_void, x: *mut f32, y: *mut f32) -> c_int;
 }
 
@@ -28,7 +34,7 @@ pub enum Event {
 }
 #[derive(Copy, Clone)]
 pub enum Target {
-    Wrist = 0,
+    Chat = 0,
     Dashboard = 1,
     Icon = 2,
 }
@@ -74,8 +80,16 @@ impl Vr {
         })
     }
 
-    pub fn pin(&mut self, right: bool, visible: bool) -> io::Result<()> {
-        result(unsafe { framevr_pin(self.0.as_ptr(), right.into(), visible.into()) })
+    pub fn pin(&mut self, anchor: Anchor, offset: Offset, visible: bool) -> io::Result<()> {
+        result(unsafe {
+            framevr_pin(
+                self.0.as_ptr(),
+                anchor as c_int,
+                offset.x.into(),
+                offset.y.into(),
+                visible.into(),
+            )
+        })
     }
 
     pub fn poll(&mut self) -> Option<Event> {
