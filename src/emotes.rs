@@ -1,4 +1,7 @@
-use crate::chat::valid_emote_id;
+use crate::{
+    chat::valid_emote_id,
+    net::{USER_AGENT, http_agent},
+};
 use image::{
     AnimationDecoder, DynamicImage, ImageDecoder, ImageFormat, Limits, RgbaImage,
     codecs::{gif::GifDecoder, png::PngDecoder, webp::WebPDecoder},
@@ -142,35 +145,8 @@ fn endpoints(id: &str) -> [(usize, Provider, String); 4] {
     ]
 }
 
-#[allow(
-    deprecated,
-    reason = "Use the same ring crypto provider as the anonymous Twitch IRC client"
-)]
-fn http_agent(timeout_secs: u64) -> ureq::Agent {
-    let tls = ureq::tls::TlsConfig::builder()
-        .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::ring::default_provider()))
-        .build();
-    ureq::config::Config::builder()
-        .tls_config(tls)
-        .timeout_global(Some(Duration::from_secs(timeout_secs)))
-        .timeout_connect(Some(Duration::from_secs(4)))
-        .https_only(true)
-        .max_redirects(0)
-        .proxy(None)
-        .max_idle_connections(8)
-        .build()
-        .into()
-}
-
 fn fetch(agent: &ureq::Agent, url: &str, limit: usize) -> io::Result<Option<Vec<u8>>> {
-    let response = match agent
-        .get(url)
-        .header(
-            "User-Agent",
-            concat!("SteamFrame-TwitchChat/", env!("CARGO_PKG_VERSION")),
-        )
-        .call()
-    {
+    let response = match agent.get(url).header("User-Agent", USER_AGENT).call() {
         Ok(response) if response.status().is_success() => response,
         Err(ureq::Error::StatusCode(404)) => return Ok(None),
         Ok(response) => return Err(io::Error::other(format!("HTTP {}", response.status()))),

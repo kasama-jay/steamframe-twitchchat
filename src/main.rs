@@ -1,6 +1,8 @@
 mod chat;
 mod emotes;
+mod net;
 mod ui;
+mod update;
 mod vr;
 mod vulkan;
 
@@ -9,8 +11,9 @@ use std::{
     env,
     fs::{self, OpenOptions},
     io::{self, Write},
+    os::unix::process::CommandExt,
     path::{Path, PathBuf},
-    process::ExitCode,
+    process::{Command, ExitCode},
     thread,
     time::{Duration, Instant},
 };
@@ -212,7 +215,7 @@ fn config_home() -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::other("no home directory"))
 }
 
-const HELP: &str = "Usage: steamframe-twitchchat [--channel LOGIN] [--anchor left|right|head] [--rows 2..18] [--opacity 0..100] [--static-emotes] [--demo]\n       steamframe-twitchchat --probe LOGIN\n\nSet a channel, attachment, panel height, or opacity (saved on launch).\n--demo uses sample text and emotes without contacting Twitch. --static-emotes disables animation.\n--probe tests anonymous TLS IRC. --probe-emotes ROOM_ID tests CDN images and catalogs.";
+const HELP: &str = "Usage: steamframe-twitchchat [--channel LOGIN] [--anchor left|right|head] [--rows 2..18] [--opacity 0..100] [--static-emotes] [--demo]\n       steamframe-twitchchat --probe LOGIN\n\nSet a channel, attachment, panel height, or opacity (saved on launch).\n--demo uses sample text and emotes without contacting Twitch. --static-emotes disables animation.\n--probe tests anonymous TLS IRC. --probe-emotes ROOM_ID tests CDN images and catalogs.\n--check-update checks GitHub without starting SteamVR.";
 
 fn main() -> ExitCode {
     if let Err(error) = run() {
@@ -236,6 +239,12 @@ fn run() -> io::Result<()> {
             "--version" => {
                 println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
                 return Ok(());
+            }
+            "--check-update" => {
+                if args.peek().is_some() || demo || static_emotes || !overrides.is_empty() {
+                    return Err(io::Error::other("usage: --check-update"));
+                }
+                return update::check_cli();
             }
             "--demo" => demo = true,
             "--static-emotes" => static_emotes = true,
@@ -302,7 +311,16 @@ fn run() -> io::Result<()> {
     let bundle = exe
         .parent()
         .ok_or_else(|| io::Error::other("executable has no parent directory"))?;
-    overlay(bundle, &config, settings, demo, static_emotes)
+    if let Some(exe) = overlay(bundle, &config, settings, demo, static_emotes)? {
+        // OpenVR is shut down by overlay() before exec. The config lock's
+        // close-on-exec descriptor is released when the new image starts.
+        let mut command = Command::new(exe);
+        if static_emotes {
+            command.arg("--static-emotes");
+        }
+        return Err(command.exec());
+    }
+    Ok(())
 }
 
 fn probe(channel: String) -> io::Result<()> {
@@ -329,8 +347,13 @@ fn overlay(
     mut settings: Settings,
     demo: bool,
     static_emotes: bool,
-) -> io::Result<()> {
+) -> io::Result<Option<PathBuf>> {
     use ui::Action;
+    enum Page {
+        Main,
+        Placement,
+        Updates,
+    }
     let mut vr = vr::Vr::open(bundle)?;
     vr.draw(Target::Icon, &mut ui::icon())?;
     let mut messages = VecDeque::with_capacity(24);
@@ -346,7 +369,9 @@ fn overlay(
     let mut dash_dirty = true;
     let mut chat_ready = false;
     let mut editor: Option<ui::ChannelEditor> = None;
-    let mut placement = false;
+    let mut page = Page::Main;
+    let mut update = update::Manager::new(bundle, config, demo);
+    update.check();
     let mut last_upload = None;
     let mut last_pin = None;
     let mut upload_errors = 0;
@@ -396,10 +421,10 @@ fn overlay(
                                 }
                             }
                         }
-                    } else if let Some(action) = if placement {
-                        ui::placement_hit(x, y)
-                    } else {
-                        ui::hit(x, y)
+                    } else if let Some(action) = match page {
+                        Page::Main => ui::hit(x, y),
+                        Page::Placement => ui::placement_hit(x, y),
+                        Page::Updates => ui::updates_hit(&update, x, y),
                     } {
                         notice = None;
                         dash_dirty = true;
@@ -411,8 +436,16 @@ fn overlay(
                                 settings.anchor = anchor;
                                 change = true;
                             }
-                            Action::Placement => placement = true,
-                            Action::Back => placement = false,
+                            Action::Placement => page = Page::Placement,
+                            Action::Updates => page = Page::Updates,
+                            Action::CheckUpdate => update.check(),
+                            Action::InstallUpdate => update.install(),
+                            Action::RestartUpdated => {
+                                if let Some(path) = update.restart_path() {
+                                    return Ok(Some(path));
+                                }
+                            }
+                            Action::Back => page = Page::Main,
                             Action::OffsetX(delta) => {
                                 let offset = settings.offset_mut();
                                 offset.x = (offset.x + delta).clamp(-MAX_OFFSET_CM, MAX_OFFSET_CM);
@@ -482,11 +515,19 @@ fn overlay(
                 }
             }
         }
+        dash_dirty |= update.poll();
         if dash_dirty {
             let mut canvas = match &editor {
                 Some(editor) => ui::editor(editor),
-                None if placement => ui::placement(&settings),
-                None => ui::dashboard(&settings, notice.unwrap_or(status)),
+                None => match page {
+                    Page::Main => ui::dashboard(
+                        &settings,
+                        notice.unwrap_or(status),
+                        update.update_available(),
+                    ),
+                    Page::Placement => ui::placement(&settings),
+                    Page::Updates => ui::updates(&update),
+                },
             };
             vr.draw(Target::Dashboard, &mut canvas)?;
             dash_dirty = false;
@@ -554,7 +595,7 @@ fn overlay(
         }
         thread::sleep(Duration::from_millis(20));
     }
-    Ok(())
+    Ok(None)
 }
 
 fn startup_status(settings: &Settings, demo: bool) -> &'static str {

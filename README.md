@@ -9,14 +9,22 @@ An experimental, native SteamVR overlay. It shows recent Twitch chat attached to
 
    ```sh
    cd ~/Downloads
-   tar -xzf steamframe-twitchchat-v0.3.0-linux-arm64.tar.gz
-   cd steamframe-twitchchat-v0.3.0-linux-arm64
+   tar -xzf steamframe-twitchchat-v0.4.0-linux-arm64.tar.gz
+   cd steamframe-twitchchat-v0.4.0-linux-arm64
    ./install.sh
    ```
 
-   The release includes a `.sha256` file; if you downloaded it too, verify the archive before extraction with `sha256sum -c steamframe-twitchchat-v0.3.0-linux-arm64.tar.gz.sha256`.
+   The release includes a `.sha256` file; if you downloaded it too, verify the archive before extraction with `sha256sum -c steamframe-twitchchat-v0.4.0-linux-arm64.tar.gz.sha256`.
 3. With native SteamVR running, use **SteamVR dashboard → + → Twitch Chat**. If the launch entry doesn't appear, run `~/.local/opt/steamframe-twitchchat/launch.sh` on the headset instead. After launch, open the **Twitch Chat** dashboard tab.
 4. Click the channel field, use the controller laser to enter the Twitch login (not the URL) on the built-in keyboard, and select **Save**. To disconnect from Twitch, select **Clear**, then **Save**. Pick **Left**, **Right**, or **Head**, and adjust the **Background** opacity with **− / +**. Close the dashboard to play; the chat panel itself doesn’t capture input.
+
+### Update from inside VR
+
+Install v0.4.0 once with the instructions above. After that, the dashboard checks the public GitHub Releases page on startup. Open **Updates** (or **Update ready**), select **Check for updates** to refresh, then **Install update** and **Restart overlay**. It only installs when you press the button. No GitHub sign-in or `sudo` is needed. GitHub prereleases are included because that’s where the current headset builds are published.
+
+The updater checks the ARM64 archive’s size and SHA-256 against the public GitHub release metadata. It stages a complete copy before atomically replacing the installed bundle, without running the downloaded installer script. Settings are stored outside the bundle and are preserved. Backups are kept under `~/.local/opt/.steamframe-twitchchat-previous-*/bundle`; the exact path is printed in the launcher log. Builds run directly from Downloads or the Devkit can check for updates, but only the normal per-user installation can install them. The offline demo doesn’t check GitHub.
+
+`~/.local/opt/steamframe-twitchchat/launch.sh --check-update` checks for a newer release without opening SteamVR.
 
 ### Position and size
 

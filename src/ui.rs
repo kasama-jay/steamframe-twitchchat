@@ -2,6 +2,7 @@ use crate::{
     Anchor, Settings,
     chat::{MAX_CHANNEL_LEN, Message},
     emotes::{Assets, Catalog, Key, Provider},
+    update,
 };
 use font8x8::{BASIC_FONTS, GREEK_FONTS, LATIN_FONTS, UnicodeFonts};
 use std::collections::VecDeque;
@@ -120,6 +121,10 @@ pub enum Action {
     Channel,
     Anchor(Anchor),
     Placement,
+    Updates,
+    CheckUpdate,
+    InstallUpdate,
+    RestartUpdated,
     Back,
     OffsetX(i16),
     OffsetY(i16),
@@ -141,7 +146,8 @@ struct Rect {
 const fn r(x: usize, y: usize, w: usize, h: usize) -> Rect {
     Rect { x, y, w, h }
 }
-const CONTROLS: [(Action, Rect); 9] = [
+const CONTROLS: [(Action, Rect); 10] = [
+    (Action::Updates, r(400, 18, 216, 40)),
     (Action::Channel, r(24, 94, 592, 44)),
     (Action::Anchor(Anchor::Left), r(154, 153, 144, 40)),
     (Action::Anchor(Anchor::Right), r(312, 153, 144, 40)),
@@ -180,7 +186,7 @@ pub fn hit(x: f32, vr_y: f32) -> Option<Action> {
         .find_map(|(action, r)| r.contains(x, vr_y).then_some(*action))
 }
 
-pub fn dashboard(settings: &Settings, status: &str) -> Canvas {
+pub fn dashboard(settings: &Settings, status: &str, newer_release: bool) -> Canvas {
     let mut c = Canvas::new(DASH_W, DASH_H, [24, 19, 35, 255]);
     c.rect(0, 0, DASH_W, 4, BORDER);
     c.text(24, 24, 3, "Twitch Chat", INK);
@@ -199,6 +205,8 @@ pub fn dashboard(settings: &Settings, status: &str) -> Canvas {
             Action::Channel => (channel.as_str(), false),
             Action::Anchor(anchor) => (anchor.label(), settings.anchor == anchor),
             Action::Placement => ("Placement", false),
+            Action::Updates if newer_release => ("Update ready", true),
+            Action::Updates => ("Updates", false),
             Action::Dimmer => ("-", false),
             Action::Brighter => ("+", false),
             Action::Toggle if settings.visible => ("Hide chat", true),
@@ -247,6 +255,79 @@ pub fn placement(settings: &Settings) -> Canvas {
     for (action, rect, label) in PLACEMENT {
         c.button(rect, label, action == Action::Back);
     }
+    c
+}
+
+const UPDATE_BUTTON: Rect = r(324, 209, 292, 44);
+const CHECK_BUTTON: Rect = r(24, 209, 284, 44);
+const UPDATE_BACK: Rect = r(24, 280, 192, 40);
+
+pub fn updates_hit(manager: &update::Manager, x: f32, y: f32) -> Option<Action> {
+    if UPDATE_BACK.contains(x, y) {
+        Some(Action::Back)
+    } else if CHECK_BUTTON.contains(x, y) && manager.can_check() {
+        Some(Action::CheckUpdate)
+    } else if UPDATE_BUTTON.contains(x, y) {
+        if manager.can_install() {
+            Some(Action::InstallUpdate)
+        } else if matches!(manager.status, update::Status::Installed(_)) {
+            Some(Action::RestartUpdated)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+pub fn updates(manager: &update::Manager) -> Canvas {
+    use update::Status;
+    let mut c = Canvas::new(DASH_W, DASH_H, [24, 19, 35, 255]);
+    c.rect(0, 0, DASH_W, 4, BORDER);
+    c.text(24, 22, 3, "Updates", INK);
+    c.text(24, 73, 2, &format!("Running v{}", update::CURRENT), MUTED);
+    let (status, help) = match &manager.status {
+        Status::Idle => ("Check GitHub for updates".into(), ""),
+        Status::Disabled => ("Offline demo".into(), "Updates are disabled in demo mode."),
+        Status::Checking => ("Checking GitHub...".into(), ""),
+        Status::Current => ("No newer ARM64 release".into(), ""),
+        Status::Available(version) => (
+            format!("v{version} available"),
+            if manager.can_install() {
+                "Your chat settings will be kept."
+            } else {
+                "Run the release installer once to enable in-app updates."
+            },
+        ),
+        Status::Installing(version) => (
+            format!("Installing v{version}..."),
+            "Checking the download and replacing the app.",
+        ),
+        Status::Installed(version) => (
+            format!("Installed v{version}"),
+            "Restart the overlay to use the new version.",
+        ),
+        Status::FailedCheck => (
+            "Could not check GitHub".into(),
+            "Check your connection and try again.",
+        ),
+        Status::FailedInstall(version) => (
+            format!("Could not install v{version}"),
+            "Try again or check the overlay log.",
+        ),
+    };
+    c.text(24, 116, 2, &status, ACCENT);
+    c.text(24, 157, 1, help, MUTED);
+    if manager.can_check() {
+        c.button(CHECK_BUTTON, "Check for updates", false);
+    }
+    if manager.can_install() {
+        c.button(UPDATE_BUTTON, "Install update", true);
+    }
+    if matches!(manager.status, Status::Installed(_)) {
+        c.button(UPDATE_BUTTON, "Restart overlay", true);
+    }
+    c.button(UPDATE_BACK, "Back", false);
     c
 }
 
