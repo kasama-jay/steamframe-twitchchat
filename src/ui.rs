@@ -703,7 +703,7 @@ mod tests {
             "Ready",
             &VecDeque::new(),
             &Catalog::default(),
-            &Assets::new(),
+            &Assets::new(None),
             None,
         )
         .canvas;
@@ -769,7 +769,7 @@ mod tests {
             Message::new("carol", "three", ""),
         ]);
         let catalog = Catalog::default();
-        let assets = Assets::new();
+        let assets = Assets::new(None);
         let shorter = chat_panel(&settings, "Ready", &messages, &catalog, &assets, None).canvas;
         assert!(
             !shorter
@@ -804,7 +804,7 @@ mod tests {
         let mut p = [0, 0, 0, 0];
         over(&mut p, [200, 100, 50, 128]);
         assert_eq!(p, [200, 100, 50, 128]);
-        let mut assets = Assets::new();
+        let mut assets = Assets::new(None);
         let mut catalog = Catalog::default();
         assets.demo(&mut catalog);
         let key = |name| catalog.lookup(name).unwrap().key.clone();

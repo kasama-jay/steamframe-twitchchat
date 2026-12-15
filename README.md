@@ -9,18 +9,18 @@ An experimental, native SteamVR overlay. It shows recent Twitch chat attached to
 
    ```sh
    cd ~/Downloads
-   tar -xzf steamframe-twitchchat-v0.4.0-linux-arm64.tar.gz
-   cd steamframe-twitchchat-v0.4.0-linux-arm64
+   tar -xzf steamframe-twitchchat-v0.4.1-linux-arm64.tar.gz
+   cd steamframe-twitchchat-v0.4.1-linux-arm64
    ./install.sh
    ```
 
-   The release includes a `.sha256` file; if you downloaded it too, verify the archive before extraction with `sha256sum -c steamframe-twitchchat-v0.4.0-linux-arm64.tar.gz.sha256`.
+   The release includes a `.sha256` file; if you downloaded it too, verify the archive before extraction with `sha256sum -c steamframe-twitchchat-v0.4.1-linux-arm64.tar.gz.sha256`.
 3. With native SteamVR running, use **SteamVR dashboard → + → Twitch Chat**. If the launch entry doesn't appear, run `~/.local/opt/steamframe-twitchchat/launch.sh` on the headset instead. After launch, open the **Twitch Chat** dashboard tab.
 4. Click the channel field, use the controller laser to enter the Twitch login (not the URL) on the built-in keyboard, and select **Save**. To disconnect from Twitch, select **Clear**, then **Save**. Pick **Left**, **Right**, or **Head**, and adjust the **Background** opacity with **− / +**. Close the dashboard to play; the chat panel itself doesn’t capture input.
 
 ### Update from inside VR
 
-Install v0.4.0 once with the instructions above. After that, the dashboard checks the public GitHub Releases page on startup. Open **Updates** (or **Update ready**), select **Check for updates** to refresh, then **Install update** and **Restart overlay**. It only installs when you press the button. No GitHub sign-in or `sudo` is needed. GitHub prereleases are included because that’s where the current headset builds are published.
+If you’re upgrading from before v0.4.0, install the current release manually once. The dashboard then checks the public GitHub Releases page on startup. Open **Updates** (or **Update ready**), select **Check for updates** to refresh, then **Install update** and **Restart overlay**. It only installs when you press the button. No GitHub sign-in or `sudo` is needed. GitHub prereleases are included because that’s where the current headset builds are published.
 
 The updater checks the ARM64 archive’s size and SHA-256 against the public GitHub release metadata. It stages a complete copy before atomically replacing the installed bundle, without running the downloaded installer script. Settings are stored outside the bundle and are preserved. Backups are kept under `~/.local/opt/.steamframe-twitchchat-previous-*/bundle`; the exact path is printed in the launcher log. Builds run directly from Downloads or the Devkit can check for updates, but only the normal per-user installation can install them. The offline demo doesn’t check GitHub.
 
@@ -36,7 +36,7 @@ For manual configuration, the settings file also accepts `anchor=head`, `rows=12
 
 Twitch global, subscriber/channel, and other native emotes are rendered from the emote IDs in live Twitch IRC messages. BetterTTV global, channel and shared sets and 7TV global and active channel sets load automatically over HTTPS for the selected channel. Native Twitch tags win on a conflict; for text matches, channel sets win over global sets, and 7TV wins ties. 7TV zero-width emotes stack over the preceding emote. BetterTTV’s special modifier commands (such as `h!`) are displayed as text; they are effects, not normal emote images.
 
-Emotes are fetched on demand. The overlay shows the original text until the image loads, and keeps text visible if the asset is unavailable. Animated GIF, WebP and APNG emotes play on the Vulkan texture path at up to 12 updates/sec. If Vulkan is unavailable, the overlay uses still frames. To force still frames, quit the overlay and launch with `~/.local/opt/steamframe-twitchchat/launch.sh --static-emotes`.
+Emote images are fetched on demand and saved under `${XDG_CACHE_HOME:-$HOME/.cache}/steamframe-twitchchat/emotes-v1`. The disk cache is shared across channels and sessions, and capped at **512 MiB** and **4,096 images**. The least-recently-used images are removed first. Only recently used decoded images stay in RAM. BetterTTV and 7TV’s emote lists still refresh separately so changed channel sets can take effect. The overlay shows the original text until the image loads and keeps text visible if the asset is unavailable. Animated GIF, WebP and APNG emotes play on the Vulkan texture path at up to 12 updates/sec. If Vulkan is unavailable, the overlay uses still frames. To force still frames, quit the overlay and launch with `~/.local/opt/steamframe-twitchchat/launch.sh --static-emotes`.
 
 ### First hardware check
 

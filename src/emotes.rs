@@ -1,3 +1,5 @@
+mod disk;
+
 use crate::{
     chat::valid_emote_id,
     net::{USER_AGENT, http_agent},
@@ -10,17 +12,19 @@ use serde::Deserialize;
 use std::{
     collections::HashMap,
     io::{self, Cursor, Read},
-    sync::{Arc, Mutex, mpsc},
+    path::PathBuf,
+    sync::{Arc, Mutex, OnceLock, mpsc},
     thread,
     time::{Duration, Instant},
 };
 
 const MAX_CATALOG_BYTES: usize = 8 * 1024 * 1024;
 const MAX_IMAGE_BYTES: usize = 1024 * 1024;
-const MAX_CACHE_BYTES: usize = 16 * 1024 * 1024;
-const MAX_CACHE_ENTRIES: usize = 256;
+const MAX_RAM_BYTES: usize = 16 * 1024 * 1024;
+const MAX_RAM_ENTRIES: usize = 256;
 const MAX_ANIM_FRAMES: usize = 240;
 const REFRESH: Duration = Duration::from_secs(600);
+const TOUCH_INTERVAL: Duration = Duration::from_secs(300);
 pub const ICON_HEIGHT: u32 = 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -404,40 +408,94 @@ fn scale(image: RgbaImage) -> RgbaImage {
     resized
 }
 
+fn load_asset(
+    key: &Key,
+    cache: Option<&Mutex<disk::Cache>>,
+    fetch_image: impl FnOnce() -> Option<Vec<u8>>,
+) -> Option<Emote> {
+    if let Some(cache) = cache {
+        let cached = cache.lock().unwrap().read(key);
+        if let Some(bytes) = cached {
+            if let Ok(emote) = decode(&bytes) {
+                return Some(emote);
+            }
+            cache.lock().unwrap().discard(key);
+        }
+    }
+    let bytes = fetch_image()?;
+    let emote = decode(&bytes).ok()?;
+    if let Some(cache) = cache {
+        let _ = cache.lock().unwrap().store(key, &bytes);
+    }
+    Some(emote)
+}
+
+enum Job {
+    Load(Key),
+    Touch(Key),
+}
+
 pub struct Assets {
     states: HashMap<Key, State>,
-    requests: mpsc::SyncSender<Key>,
+    requests: mpsc::SyncSender<Job>,
     results: mpsc::Receiver<(Key, Option<Emote>)>,
     cache_bytes: usize,
+    disk_enabled: bool,
 }
 
 enum State {
     Pending,
     Failed(Instant),
-    Ready { emote: Emote, used: Instant },
+    Ready {
+        emote: Emote,
+        used: Instant,
+        last_touch: Instant,
+    },
 }
 
 impl Assets {
-    pub fn new() -> Self {
-        let (requests, jobs) = mpsc::sync_channel::<Key>(24);
+    pub fn new(cache_dir: Option<PathBuf>) -> Self {
+        let (requests, jobs) = mpsc::sync_channel::<Job>(24);
         let (done, results) = mpsc::sync_channel(4);
         let jobs = Arc::new(Mutex::new(jobs));
+        let disk = Arc::new(OnceLock::new());
         for _ in 0..2 {
             let jobs = Arc::clone(&jobs);
             let done = done.clone();
+            let disk = Arc::clone(&disk);
+            let cache_dir = cache_dir.clone();
             thread::spawn(move || {
+                let disk = disk
+                    .get_or_init(|| {
+                        cache_dir.and_then(|dir| match disk::Cache::open(&dir) {
+                            Ok(cache) => Some(Mutex::new(cache)),
+                            Err(e) => {
+                                eprintln!("Disk emote cache unavailable; using memory only: {e}");
+                                None
+                            }
+                        })
+                    })
+                    .as_ref();
                 let agent = http_agent(8);
                 loop {
                     let job = jobs.lock().unwrap().recv();
-                    let Ok(key) = job else {
-                        break;
-                    };
-                    let emote = key
-                        .url()
-                        .and_then(|url| fetch(&agent, &url, MAX_IMAGE_BYTES).ok().flatten())
-                        .and_then(|data| decode(&data).ok());
-                    if done.send((key, emote)).is_err() {
-                        break;
+                    match job {
+                        Ok(Job::Load(key)) => {
+                            let emote = load_asset(&key, disk, || {
+                                key.url().and_then(|url| {
+                                    fetch(&agent, &url, MAX_IMAGE_BYTES).ok().flatten()
+                                })
+                            });
+                            if done.send((key, emote)).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(Job::Touch(key)) => {
+                            if let Some(disk) = disk {
+                                disk.lock().unwrap().touch(&key);
+                            }
+                        }
+                        Err(_) => break,
                     }
                 }
             });
@@ -447,6 +505,7 @@ impl Assets {
             requests,
             results,
             cache_bytes: 0,
+            disk_enabled: cache_dir.is_some(),
         }
     }
 
@@ -457,7 +516,11 @@ impl Assets {
             let state = match result {
                 Some(emote) => {
                     self.cache_bytes += emote.bytes();
-                    State::Ready { emote, used: now }
+                    State::Ready {
+                        emote,
+                        used: now,
+                        last_touch: now,
+                    }
                 }
                 None => State::Failed(now),
             };
@@ -469,7 +532,7 @@ impl Assets {
     }
 
     fn trim(&mut self) {
-        while self.cache_bytes > MAX_CACHE_BYTES || self.states.len() > MAX_CACHE_ENTRIES {
+        while self.cache_bytes > MAX_RAM_BYTES || self.states.len() > MAX_RAM_ENTRIES {
             let key = self
                 .states
                 .iter()
@@ -498,15 +561,25 @@ impl Assets {
     pub fn touch(&mut self, key: &Key) {
         let now = Instant::now();
         match self.states.get_mut(key) {
-            Some(State::Ready { used, .. }) => {
+            Some(State::Ready {
+                used, last_touch, ..
+            }) => {
                 *used = now;
+                if self.disk_enabled
+                    && key.provider != Provider::Demo
+                    && now.duration_since(*last_touch) >= TOUCH_INTERVAL
+                    && self.requests.try_send(Job::Touch(key.clone())).is_ok()
+                {
+                    *last_touch = now;
+                }
                 return;
             }
             Some(State::Pending) => return,
             Some(State::Failed(at)) if now.duration_since(*at) < Duration::from_secs(180) => return,
             _ => {}
         }
-        if key.provider != Provider::Demo && self.requests.try_send(key.clone()).is_ok() {
+        if key.provider != Provider::Demo && self.requests.try_send(Job::Load(key.clone())).is_ok()
+        {
             self.states.insert(key.clone(), State::Pending);
         }
     }
@@ -544,6 +617,7 @@ impl Assets {
                 State::Ready {
                     emote,
                     used: Instant::now(),
+                    last_touch: Instant::now(),
                 },
             );
             catalog.sets[3].insert(
@@ -685,5 +759,32 @@ mod tests {
             .write_to(&mut png, ImageFormat::Png)
             .unwrap();
         assert!(decode(png.get_ref()).is_err());
+    }
+
+    #[test]
+    fn cached_emote_survives_restart_and_corrupt_image_is_replaced() {
+        let root = tempfile::tempdir().unwrap();
+        let key = Key {
+            provider: Provider::Twitch,
+            id: "25".into(),
+        };
+        let mut png = Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(RgbaImage::from_pixel(28, 28, Rgba([80, 90, 100, 255])))
+            .write_to(&mut png, ImageFormat::Png)
+            .unwrap();
+        let png = png.into_inner();
+        {
+            let disk = Mutex::new(disk::Cache::open(root.path()).unwrap());
+            assert!(load_asset(&key, Some(&disk), || Some(png.clone())).is_some());
+        }
+        let disk = Mutex::new(disk::Cache::open(root.path()).unwrap());
+        let loaded = load_asset(&key, Some(&disk), || {
+            panic!("warm disk cache triggered a download")
+        })
+        .unwrap();
+        assert_eq!(loaded.at(None).get_pixel(0, 0).0, [80, 90, 100, 255]);
+        disk.lock().unwrap().store(&key, b"invalid image").unwrap();
+        assert!(load_asset(&key, Some(&disk), || Some(png)).is_some());
+        assert!(load_asset(&key, Some(&disk), || panic!("replacement wasn't cached")).is_some());
     }
 }

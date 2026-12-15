@@ -215,6 +215,14 @@ fn config_home() -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::other("no home directory"))
 }
 
+fn emote_cache_dir() -> Option<PathBuf> {
+    env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
+        .map(|base| base.join("steamframe-twitchchat/emotes-v1"))
+}
+
 const HELP: &str = "Usage: steamframe-twitchchat [--channel LOGIN] [--anchor left|right|head] [--rows 2..18] [--opacity 0..100] [--static-emotes] [--demo]\n       steamframe-twitchchat --probe LOGIN\n\nSet a channel, attachment, panel height, or opacity (saved on launch).\n--demo uses sample text and emotes without contacting Twitch. --static-emotes disables animation.\n--probe tests anonymous TLS IRC. --probe-emotes ROOM_ID tests CDN images and catalogs.\n--check-update checks GitHub without starting SteamVR.";
 
 fn main() -> ExitCode {
@@ -358,7 +366,7 @@ fn overlay(
     vr.draw(Target::Icon, &mut ui::icon())?;
     let mut messages = VecDeque::with_capacity(24);
     let mut catalog = emotes::Catalog::default();
-    let mut assets = emotes::Assets::new();
+    let mut assets = emotes::Assets::new(if demo { None } else { emote_cache_dir() });
     let started = Instant::now();
     let mut animated_on_screen = false;
     let mut last_pixels = None;
